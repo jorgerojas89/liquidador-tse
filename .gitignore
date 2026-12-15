@@ -1,13 +1,34 @@
+# El repositorio es PÚBLICO: ante la duda, no se sube.
+
 # Base de datos y PDF adjuntos (se quedan en el computador de quien usa la app)
 almacen/
+*.db
+*.db-journal
+
+# Insumos: solo suben los README y los CSV de precarga
+insumos/**
+!insumos/**/
+!insumos/**/README.md
+!insumos/**/*.csv
+
+# Notas privadas (servidor, publicación) y respaldos de código
+docs/privado/
+docs/historico/*.zip
 
 # Python
 __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+venv/
 
-# Sistema y editores
+# Claves
+.env
+.streamlit/secrets.toml
+
+# Sistema, editores y asistentes
 .DS_Store
 .vscode/
-.claude/settings.local.json
+.claude/
+.agents/
+CLAUDE.local.md

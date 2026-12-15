@@ -1,0 +1,38 @@
+# Tema del Liquidador TSE (2026-12-15, propuesta B «mesa de trabajo»): azul
+# institucional, sobrio, con modo claro y oscuro. Cada uno se elige en el menú
+# ⋮ → Settings; por defecto sigue la configuración del sistema.
+# Contraste: texto ≥ 15:1; botón principal ≥ 4,5:1; acento sobre fondo ≥ 3:1 (oscuro) y 7:1 (claro).
+
+[theme]
+font = "sans-serif"
+codeFont = "monospace"
+baseFontSize = 14
+baseRadius = "medium"
+buttonRadius = "medium"
+showWidgetBorder = true
+# Las cifras llevan 5 decimales: con el tamaño por defecto los totales se cortaban con «…».
+metricValueFontSize = "1.35rem"
+metricValueFontWeight = 600
+headingFontWeights = [700, 650, 600, 600, 600, 600]
+headingFontSizes = ["1.9rem", "1.35rem", "1.12rem", "1rem", "0.95rem", "0.9rem"]
+
+[theme.light]
+primaryColor = "#1d4f91"
+backgroundColor = "#f7f8fa"
+secondaryBackgroundColor = "#eceff4"
+textColor = "#18202b"
+linkColor = "#1d4f91"
+borderColor = "#cfd5df"
+dataframeBorderColor = "#dde2ea"
+dataframeHeaderBackgroundColor = "#e6eaf1"
+
+[theme.dark]
+# Más oscuro que el resto de acentos: el botón principal lleva texto blanco (4,7:1).
+primaryColor = "#3f74c0"
+backgroundColor = "#0f141b"
+secondaryBackgroundColor = "#19212c"
+textColor = "#e3e8ef"
+linkColor = "#9cc0f0"
+borderColor = "#2f3a49"
+dataframeBorderColor = "#273140"
+dataframeHeaderBackgroundColor = "#1c2531"
