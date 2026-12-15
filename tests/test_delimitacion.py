@@ -19,7 +19,7 @@ import pytest
 
 from datos import repositorio as repo
 from motor import delimitacion as dm
-from motor.delimitacion import SIN_ASIGNAR, Delimitacion, FilaDelimitacion as F_, numero_desde_texto as n
+from motor.delimitacion import NO_ATRIBUIBLE, Delimitacion, FilaDelimitacion as F_, numero_desde_texto as n
 from motor.parametros import PARAMETROS_VIGENTES
 
 D = Decimal
@@ -56,7 +56,7 @@ def betania():
             F_("PNNCueva de los Guacharos"),
             F_("PNNPuracé", None, n("48.302,63666")),
             F_("PNNNevado del Huila", None, n("49.656,96439")),
-            F_(SIN_ASIGNAR, None, n("2.506,64547")),
+            F_(NO_ATRIBUIBLE, None, n("2.506,64547"), tipo_area="litigio", alerta="Litigio de límites Cauca - Huila."),
         ),
     )
 
@@ -101,18 +101,18 @@ def test_guavio_cuadra_y_aplica_formula_2():
     assert dm.formula(guavio()) == 2
     # N/A vale 0 ha: CORPOCHIVOR no recibe nada, la CAR solo por S2.
     assert razones["CORPOCHIVOR"] == 0
-    assert razones["CAR"] == ALFA * Fraction("8302.21452") / Fraction("108297.21898")
+    assert razones["CAR"] == ALFA * Fraction("8302.21452") / Fraction("108297.21898")   # relación exacta
     assert any("CORPOCHIVOR" in a and "0 %" in a for a in r.avisos)
 
 
-def test_betania_retiene_la_parte_urbana_o_en_litigio():
+def test_betania_el_area_en_litigio_no_participa():
     r = validar(betania())
     assert r.ok, r.errores
     razones = {x.autoridad_id: x for x in dm.razones(betania())}
-    assert sum(x.razon for x in razones.values()) == 1
-    retenido = razones[SIN_ASIGNAR].razon
-    assert retenido == ALFA * Fraction("2506.64547") / Fraction("266302.77501")
-    assert any("retenido sin asignar" in a for a in r.avisos)
+    assert razones[NO_ATRIBUIBLE].razon == 0
+    assert sum(x.razon for k, x in razones.items() if k != NO_ATRIBUIBLE) == 1
+    assert any("no participa en la distribución" in a for a in r.avisos)
+    assert dm.NOTA_LITIGIO in r.avisos and "Litigio de límites Cauca - Huila." in r.avisos
 
 
 def test_guatape_sin_columna_s2_aplica_formula_1():
@@ -243,28 +243,31 @@ def test_corregir_un_borrador(con):
     assert repo.validar_delimitacion(con, d).errores == ["Falta la fecha de vigencia."]
 
 
-def test_sin_asignar_existe_en_la_base(con):
+def test_el_area_no_atribuible_se_guarda_con_su_tipo(con):
     p = repo.crear_proyecto(con, "Betania", codigo_submercado="CHBG")
     d = repo.crear_delimitacion(
         con, p, "2400DGIG-2026-0000630-EE", "2026-11-11", "2026-12-01", "hectareas",
-        [{"autoridad": f.autoridad, "s1_ha": f.s1_ha, "s2_ha": f.s2_ha} for f in betania().filas],
+        [{"autoridad": f.autoridad, "s1_ha": f.s1_ha, "s2_ha": f.s2_ha, "tipo_area": f.tipo_area} for f in betania().filas],
         pdf_sha256="d" * 64, trae_s2=True, paramo_declarado=True,
         s1_t_declarado=betania().s1_t_declarado, s2_t_declarado=betania().s2_t_declarado,
     )
     assert repo.confirmar_delimitacion(con, d).ok
+    fila = next(f for f in repo.filas_delimitacion(con, d) if f["autoridad_sigla"] == NO_ATRIBUIBLE)
+    assert (fila["s1_ha"], fila["s2_ha"], fila["tipo_area"]) == (None, "2506.64547", "litigio")
 
 
-def test_el_residuo_de_centavos_nunca_va_a_la_parte_sin_asignar():
-    """Sintético: SIN_ASIGNAR tiene la mayor participación y aun así el
-    residuo de centavos va a la mayor autoridad real (en empate, la primera
-    por sigla)."""
+def test_el_area_no_atribuible_nunca_recibe():
+    """Sintético: es la mayor área y aun así no recibe; las otras dos reciben
+    lo mismo, sin que a ninguna se le sume un residuo."""
     from motor.liquidacion import liquidar_central
     d = dm.Delimitacion(modo="hectareas", filas=(
-        dm.FilaDelimitacion(SIN_ASIGNAR, D("3")), dm.FilaDelimitacion("CORNARE", D("2")),
+        dm.FilaDelimitacion(NO_ATRIBUIBLE, D("3")), dm.FilaDelimitacion("CORNARE", D("2")),
         dm.FilaDelimitacion("CVC", D("2"))))
-    k = liquidar_central(D("1000001"), D("189.02930"), d)
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn
-    assert [f.autoridad for f in k.filas if f.ajuste_residuo] == ["CORNARE"]
+    for kwh in ("1000001", "1000002", "1000003", "999999"):
+        k = liquidar_central(D(kwh), D("189.02930"), d)
+        assert [f.razon for f in k.filas] == [0, Fraction(1, 2), Fraction(1, 2)]
+        assert k.filas[1].monto == k.filas[2].monto and abs(k.diferencia) <= D("0.00001")
+        assert k.filas[0].monto == 0
 
 
 # --- centrales que XM agrupa en un solo código (Jorge, 2026-11-14) ------------------

@@ -12,12 +12,13 @@ from decimal import Decimal
 import pandas as pd
 import streamlit as st
 
-from paginas.comun import autoridades_maestro, conexion, kwh, pesos, repo
+from paginas.comun import autoridades_maestro, conexion, ir_a, pesos, repo, tabla
 from datos import proyeccion as py
-from motor.delimitacion import SIN_ASIGNAR, NumeroInvalido, numero_desde_texto, texto_colombiano
+from motor.delimitacion import NumeroInvalido, numero_desde_texto, texto_colombiano
 from motor.proyeccion import ESCENARIOS, VENTANA
 
 NOMBRE_ESC = {"bajo": "Bajo", "medio": "Medio", "alto": "Alto"}
+COLUMNAS_MES = [*(m.capitalize() for m in py.MESES), "Total año"]
 
 con = conexion()
 st.title("Proyecciones")
@@ -34,6 +35,7 @@ if not anios_xm:
     st.info("Aún no hay generación de XM cargada. La proyección se calcula con el histórico de «Generación XM»: "
             "cargue allí los archivos de los años anteriores (idealmente, los últimos 5).",
             icon=":material/electric_bolt:")
+    ir_a("Generación XM", "Cargar la generación de XM")
     st.stop()
 
 # ---------------------------------------------------------------------------
@@ -106,6 +108,7 @@ if not p.proyectadas:
     st.error("Ninguna central se puede proyectar: " + "; ".join(f"{n} — {m.lower()}" for m, n in motivos.items())
              + ". La proyección usa solo delimitaciones vigentes: confírmelas en «Delimitaciones».",
              title="Sin proyección", icon=":material/error:")
+    ir_a("Delimitaciones", "Ir a Delimitaciones")
 else:
     a, b, c, d = st.columns(4)
     a.metric(f"A transferir en {anio} (medio)", pesos(p.anual("medio")))
@@ -113,9 +116,8 @@ else:
     c.metric("Escenario alto", pesos(p.anual("alto")))
     d.metric("Centrales proyectadas", f"{len(p.proyectadas)} de {len(p.centrales)}")
     st.caption("El rango anual suma los extremos de cada mes (todos los meses secos, o todos lluviosos, a la vez): "
-               "es un rango amplio para dimensionar, no una probabilidad. "
-               + (f"Además, quedarían retenidos sin asignar {pesos(p.anual('medio', 'retenido'))} (medio)."
-                  if p.anual("medio", "retenido") > 0 else ""))
+               "es un rango amplio para dimensionar, no una probabilidad. El 3 % completo se distribuye entre las "
+               "CAR y Parques Nacionales.")
 
 vista = st.segmented_control(
     "Ver", ["Anual por autoridad", "Mensual por autoridad", "Detalle de una autoridad", "Por central", "Generación base", "Sin proyección"],
@@ -125,8 +127,6 @@ por = p.por_autoridad()
 
 
 def _nombre(sigla: str) -> str:
-    if sigla == SIN_ASIGNAR:
-        return "Retenido sin asignar (autoridad urbana o área en litigio)"
     return (autoridades.get(sigla) or {}).get("nombre") or sigla
 
 
@@ -138,69 +138,70 @@ if vista == "Anual por autoridad" and p.proyectadas:
         y_label="A transferir (millones de $)", height=280,
         alt=f"Total a transferir por mes en {anio}, escenarios bajo, medio y alto",
     )
-    st.dataframe(pd.DataFrame([{
+    st.dataframe(tabla([{
         "Sigla": s, "Autoridad ambiental": _nombre(s),
-        **{NOMBRE_ESC[e]: pesos(sum(v[e], Decimal(0))) for e in ESCENARIOS},
-    } for s, v in por.items()]), hide_index=True, width="stretch", height="content",
+        **{NOMBRE_ESC[e]: sum(v[e], Decimal(0)) for e in ESCENARIOS},
+    } for s, v in por.items()], dinero=list(NOMBRE_ESC.values())), hide_index=True, width="stretch", height="content",
         alt=f"Ingreso anual estimado por autoridad en {anio}")
 
 elif vista == "Mensual por autoridad" and p.proyectadas:
     esc = st.segmented_control("Escenario", list(ESCENARIOS), default="medio", required=True,
                                format_func=NOMBRE_ESC.get, key="proy_esc")
-    filas = [{"Sigla": s, **{py.MESES[i].capitalize(): pesos(m) for i, m in enumerate(v[esc])},
-              "Total año": pesos(sum(v[esc], Decimal(0)))} for s, v in por.items()]
-    filas.append({"Sigla": "Total a transferir", **{py.MESES[i].capitalize(): pesos(m) for i, m in enumerate(p.mensual(esc))},
-                  "Total año": pesos(p.anual(esc))})
-    st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch", height="content",
+    filas = [{"Sigla": s, **{py.MESES[i].capitalize(): m for i, m in enumerate(v[esc])},
+              "Total año": sum(v[esc], Decimal(0))} for s, v in por.items()]
+    filas.append({"Sigla": "Total a transferir", **{py.MESES[i].capitalize(): m for i, m in enumerate(p.mensual(esc))},
+                  "Total año": p.anual(esc)})
+    st.dataframe(tabla(filas, dinero=COLUMNAS_MES), hide_index=True, width="stretch", height="content",
                  alt=f"Ingreso mensual estimado por autoridad en {anio}, escenario {esc}")
-    st.caption("«Total a transferir» no incluye lo retenido sin asignar.")
 
 elif vista == "Detalle de una autoridad" and p.proyectadas:
     detalle = p.por_autoridad_y_central()
     sigla = st.selectbox("Autoridad ambiental", list(detalle), key="proy_autoridad",
-                         format_func=lambda s: _nombre(s) if s == SIN_ASIGNAR else f"{s} — {_nombre(s)}")
+                         format_func=lambda s: f"{s} — {_nombre(s)}")
     aportes = detalle[sigla]
     a, b, c = st.columns(3)
     for col, e in zip((a, b, c), ("medio", "bajo", "alto")):
-        col.metric(f"{'Retenido' if sigla == SIN_ASIGNAR else 'Recibiría'} en {anio} ({NOMBRE_ESC[e].lower()})",
+        col.metric(f"Recibiría en {anio} ({NOMBRE_ESC[e].lower()})",
                    pesos(sum(por[sigla][e], Decimal(0))))
     st.markdown(f"**De qué proyectos sale** ({len(aportes)})")
-    st.dataframe(pd.DataFrame([{
+    st.dataframe(tabla([{
         "Proyecto": x.central.nombre, "Central XM": x.central.codigo, "Participación en el 3 %": x.participacion,
-        "Meses": f"{len(x.meses)} de 12", **{NOMBRE_ESC[e]: pesos(x.anual(e)) for e in ESCENARIOS},
-    } for x in aportes]), hide_index=True, width="stretch", height="content",
+        "Meses": f"{len(x.meses)} de 12", **{NOMBRE_ESC[e]: x.anual(e) for e in ESCENARIOS},
+    } for x in aportes], dinero=list(NOMBRE_ESC.values())), hide_index=True, width="stretch", height="content",
         alt=f"Ingreso anual estimado de {sigla} en {anio}, por proyecto")
     esc = st.segmented_control("Escenario del detalle mensual", list(ESCENARIOS), default="medio", required=True,
                                format_func=NOMBRE_ESC.get, key="proy_esc_autoridad")
-    filas = [{"Proyecto": x.central.nombre, **{py.MESES[i].capitalize(): pesos(m) for i, m in enumerate(x.montos[esc])},
-              "Total año": pesos(x.anual(esc))} for x in aportes]
+    filas = [{"Proyecto": x.central.nombre, **{py.MESES[i].capitalize(): m for i, m in enumerate(x.montos[esc])},
+              "Total año": x.anual(esc)} for x in aportes]
     if len(aportes) > 1:
-        filas.append({"Proyecto": "Total", **{py.MESES[i].capitalize(): pesos(m) for i, m in enumerate(por[sigla][esc])},
-                      "Total año": pesos(sum(por[sigla][esc], Decimal(0)))})
-    st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch", height="content",
+        filas.append({"Proyecto": "Total", **{py.MESES[i].capitalize(): m for i, m in enumerate(por[sigla][esc])},
+                      "Total año": sum(por[sigla][esc], Decimal(0))})
+    st.dataframe(tabla(filas, dinero=COLUMNAS_MES), hide_index=True, width="stretch", height="content",
                  alt=f"Ingreso mensual estimado de {sigla} en {anio} por proyecto, escenario {esc}")
     st.caption("La participación es la de la delimitación vigente; si cambia durante el año, aparecen las dos.")
 
 elif vista == "Por central" and p.proyectadas:
-    st.dataframe(pd.DataFrame([{
+    st.dataframe(tabla([{
         "Proyecto": c.nombre, "Central XM": c.codigo, "Meses proyectados": f"{c.meses_proyectados} de 12",
-        "Generación media (kWh)": kwh(c.generacion_anual("medio")),
-        "Bolsa 3 % baja": pesos(c.anual("bajo")), "Bolsa 3 % media": pesos(c.anual("medio")),
-        "Bolsa 3 % alta": pesos(c.anual("alto")),
-    } for c in p.proyectadas]), hide_index=True, width="stretch", height=520,
+        "Generación media (kWh)": c.generacion_anual("medio"),
+        "Bolsa 3 % baja": c.anual("bajo"), "Bolsa 3 % media": c.anual("medio"),
+        "Bolsa 3 % alta": c.anual("alto"),
+    } for c in p.proyectadas], energia=("Generación media (kWh)",),
+        dinero=("Bolsa 3 % baja", "Bolsa 3 % media", "Bolsa 3 % alta")), hide_index=True, width="stretch", height=520,
         alt=f"Generación y bolsa anual estimadas por central en {anio}")
 
 elif vista == "Generación base" and p.proyectadas:
     nombres = {c.codigo: c for c in p.proyectadas}
     codigo = st.selectbox("Central", list(nombres), format_func=lambda k: f"{nombres[k].nombre} ({k})", key="proy_central")
     c = nombres[codigo]
-    st.dataframe(pd.DataFrame([{
+    st.dataframe(tabla([{
         "Mes": f"{py.MESES[m.mes - 1].capitalize()} {anio}",
         "Años usados": ", ".join(map(str, m.generacion.anios)) or "—",
-        "Baja (kWh)": kwh(m.generacion.bajo), "Media (kWh)": kwh(m.generacion.medio), "Alta (kWh)": kwh(m.generacion.alto),
-        "Bolsa 3 % media": pesos(m.calculo["medio"].bolsa_car_pnn) if m.proyectado else "—",
+        "Baja (kWh)": m.generacion.bajo, "Media (kWh)": m.generacion.medio, "Alta (kWh)": m.generacion.alto,
+        "Bolsa 3 % media": m.calculo["medio"].bolsa_car_pnn if m.proyectado else None,
         "Delimitación": m.radicados or m.nota,
-    } for m in c.meses]), hide_index=True, width="stretch", height="content",
+    } for m in c.meses], energia=("Baja (kWh)", "Media (kWh)", "Alta (kWh)"), dinero=("Bolsa 3 % media",)),
+        hide_index=True, width="stretch", height="content",
         alt=f"Generación mensual estimada de la central {codigo} en {anio}")
     st.caption(f"Umbral: {c.sujecion.agente}, {texto_colombiano(c.sujecion.capacidad_total_kw, 0)} kW "
                f"({c.sujecion.anio_capacidad}). Un mes sin dato en un año no cuenta como cero: no entra al promedio.")

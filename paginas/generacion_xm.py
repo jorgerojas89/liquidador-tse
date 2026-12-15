@@ -13,7 +13,7 @@ from decimal import Decimal
 import pandas as pd
 import streamlit as st
 
-from paginas.comun import conexion, repo
+from paginas.comun import conexion, ir_a, repo, tabla
 from datos import cargue_xm as cx
 from datos.rutas import dir_xm
 from motor.delimitacion import texto_colombiano
@@ -59,8 +59,10 @@ def _umbral(c: cx.CentralEnCarga) -> str:
 # Cargar un archivo
 # ---------------------------------------------------------------------------
 
-with st.container(border=True):
-    st.markdown("**Cargar un archivo de XM**")
+cargas = {c["id"]: c for c in cx.listar_cargas(con)}
+
+# Lo habitual es consultar lo cargado: el cargue va plegado si ya hay archivos.
+with st.expander("Cargar un archivo de XM", icon=":material/upload_file:", expanded=not cargas):
     origen = st.segmented_control("Origen", ["Subir archivo", "Carpeta de insumos"], default="Subir archivo",
                                   key="xm_origen")
     contenido = nombre = None
@@ -150,7 +152,7 @@ with st.container(border=True):
 # ---------------------------------------------------------------------------
 
 st.subheader("Cargues guardados")
-cargas = {c["id"]: c for c in cx.listar_cargas(con)}
+cargas = {c["id"]: c for c in cx.listar_cargas(con)}   # de nuevo: puede haber uno recién guardado
 if not cargas:
     st.info("Aún no hay archivos de XM cargados.")
     st.stop()
@@ -176,9 +178,14 @@ b.metric("Proyectos sin generación", len(r.proyectos_sin_generacion) + len(r.pr
 c.metric("Hidráulicas sin proyecto", len(r.hidraulicas_sin_proyecto))
 d.metric("Bajo el umbral o sin determinar", len(r.bajo_umbral))
 
+CUENTA_VISTA = {
+    "Proyectos": len(r.con_proyecto), "Meses": len(r.periodos),
+    "Sin cruce": len(r.proyectos_sin_generacion) + len(r.proyectos_sin_central),
+    "Hidráulicas sin proyecto": len(r.hidraulicas_sin_proyecto), "Umbral": len(r.bajo_umbral),
+}
 vista = st.segmented_control(
-    "Ver", ["Proyectos", "Meses", "Sin cruce", "Hidráulicas sin proyecto", "Umbral"], default="Proyectos",
-    key="xm_vista",
+    "Ver", list(CUENTA_VISTA), default="Proyectos", key="xm_vista",
+    format_func=lambda v: f"{v} ({CUENTA_VISTA[v]})",
 )
 
 periodos = [p["periodo"] for p in r.periodos]
@@ -201,7 +208,10 @@ if vista == "Proyectos":
                 falta = (dato["dias_archivo"] or 0) - (dato["dias_reportados"] or 0)
                 fila[etiqueta] = _kwh(dato["generacion_kwh"]) + (" *" if falta > 0 else "")
         filas.append(fila)
-    st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch", height="content")
+    derecha = st.column_config.TextColumn(alignment="right")
+    st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch", height="content",
+                 column_config={k: derecha for k in (filas[0] if filas else {}) if k[:2] == "20"},
+                 alt="Generación mensual de cada central con proyecto")
 
 elif vista == "Meses":
     st.dataframe(pd.DataFrame([{
@@ -220,7 +230,8 @@ elif vista == "Sin cruce":
                                    for x in r.proyectos_sin_generacion]), hide_index=True, width="stretch")
     if r.proyectos_sin_central:
         st.markdown("**Proyectos sin central de XM enlazada**")
-        st.caption("El enlace se hace en la pantalla Delimitaciones.")
+        st.caption("El enlace se hace en el detalle de cada delimitación («Cambiar central de XM»).")
+        ir_a("Delimitaciones", "Ir a Delimitaciones")
         st.dataframe(pd.DataFrame({"Proyecto": r.proyectos_sin_central}), hide_index=True, width="stretch")
     if not (r.proyectos_sin_generacion or r.proyectos_sin_central):
         st.success("Todos los proyectos tienen central de XM y todas aparecen en este archivo.",
@@ -229,12 +240,13 @@ elif vista == "Sin cruce":
 elif vista == "Hidráulicas sin proyecto":
     st.caption("Centrales hidráulicas del archivo que no corresponden a ninguna delimitación del IGAC. "
                "No se liquidan; se listan para detectar enlaces faltantes.")
-    st.dataframe(pd.DataFrame([{
+    st.dataframe(tabla([{
         "Central": x.codigo, "Recurso XM": x.recurso,
         "Empresa": x.sujecion.agente if x.sujecion else x.agente, "Umbral": _umbral(x),
-        "Generación del cargue (kWh)": _kwh(sum((v["generacion_kwh"] or Decimal(0) for v in x.por_periodo.values()),
-                                                Decimal(0))),
-    } for x in r.hidraulicas_sin_proyecto]), hide_index=True, width="stretch")
+        "Generación del cargue (kWh)": sum((v["generacion_kwh"] or Decimal(0) for v in x.por_periodo.values()),
+                                           Decimal(0)),
+    } for x in r.hidraulicas_sin_proyecto], energia=("Generación del cargue (kWh)",)), hide_index=True,
+        width="stretch", alt="Centrales hidráulicas del archivo sin proyecto del IGAC")
 
 elif vista == "Umbral":
     st.caption(

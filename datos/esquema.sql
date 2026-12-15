@@ -1,4 +1,4 @@
--- Liquidador TSE — esquema SQLite (paso 2, 2026-11-12; v2 2026-11-13; v3 a v6 2026-11-14)
+-- Liquidador TSE — esquema SQLite (paso 2, 2026-11-12; v2 2026-11-13; v3 a v6 2026-11-14; v7 2026-12-15)
 --
 -- Convenciones:
 --  * Toda cifra (hectáreas, kWh, $/kWh, pesos, razones) se guarda como TEXTO
@@ -11,9 +11,9 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE autoridades (
     sigla   TEXT PRIMARY KEY,
-    -- SIN_ASIGNAR: «autoridad ambiental urbana o área en litigio» del IGAC. Su
-    -- parte se calcula y se retiene; no se transfiere (Jorge, 2026-11-13).
-    tipo    TEXT NOT NULL CHECK (tipo IN ('CAR', 'PNN', 'SIN_ASIGNAR')),
+    -- NO_ATRIBUIBLE: «autoridad ambiental urbana o área en litigio» del IGAC. No
+    -- es sujeto activo: no participa en el reparto (v7, Jorge 2026-12-15).
+    tipo    TEXT NOT NULL CHECK (tipo IN ('CAR', 'PNN', 'NO_ATRIBUIBLE')),
     nombre  TEXT NOT NULL
 );
 
@@ -62,6 +62,9 @@ CREATE TABLE delimitacion_filas (
     s1_ha            TEXT,                   -- modo hectareas; NULL = «N/A» en la delimitación (0 ha)
     s2_ha            TEXT,                   -- NULL = «N/A», o la delimitación no trae columna S2
     porcentaje       TEXT,                   -- modo porcentaje, exacto («a/b» o decimal)
+    -- v7, solo la fila NO_ATRIBUIBLE: urbana | litigio | por_aclarar, y alerta informativa.
+    tipo_area        TEXT,
+    alerta           TEXT,
     PRIMARY KEY (delimitacion_id, autoridad_sigla)
 );
 
@@ -205,9 +208,11 @@ CREATE TABLE liquidacion_filas (
     autoridad_sigla      TEXT NOT NULL REFERENCES autoridades(sigla),
     s1_ha                TEXT,
     s2_ha                TEXT,
-    razon                TEXT NOT NULL,      -- fracción exacta «a/b»
-    porcentaje_mostrado  TEXT NOT NULL,      -- 5 decimales, solo presentación
-    monto                TEXT NOT NULL,      -- pesos, a centavos
-    ajuste_residuo       INTEGER NOT NULL DEFAULT 0,
+    razon                TEXT NOT NULL,      -- relación exacta de hectáreas «a/b»
+    porcentaje_mostrado  TEXT NOT NULL,      -- «% aplicado (solo CAR y PNN)», 5 decimales
+    monto                TEXT NOT NULL,      -- pesos, 5 decimales
+    ajuste_residuo       INTEGER NOT NULL DEFAULT 0,   -- en desuso desde 2026-12-15: no se asignan residuos
+    porcentaje_igac      TEXT,               -- v7: «% con todas las áreas (IGAC)», informativo
+    tipo_area            TEXT,               -- v7: solo la fila NO_ATRIBUIBLE
     PRIMARY KEY (liquidacion_id, autoridad_sigla)
 );

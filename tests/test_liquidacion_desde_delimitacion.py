@@ -24,7 +24,7 @@ from decimal import Decimal
 from motor.delimitacion import Delimitacion, FilaDelimitacion
 from motor.liquidacion import liquidar_central
 from motor.parametros import PARAMETROS_VIGENTES
-from motor.tse_calculator import AreaAutoridad, calcular_razones_de_reparto, centavos
+from motor.tse_calculator import AreaAutoridad, calcular_razones_de_reparto, dinero
 
 D = Decimal
 GENERACION, TVB = D("37123456"), D("189.02930")   # sintética; TVB 2025 de la serie CREG
@@ -62,11 +62,11 @@ def test_con_s2_declarado_aplica_la_formula_2():
 
 
 def test_la_suma_de_los_montos_da_el_tres_por_ciento_exacto():
-    """Áreas que no dividen redondo: el residuo queda asignado, no perdido."""
+    """Áreas que no dividen redondo: no se ajusta ningún residuo."""
     k = _liquidar(("CAR-A", D("45393.38087")), ("CAR-B", D("889.88840")), ("PNN-X", D("6225.87737")))
-    assert k.bolsa_car_pnn == centavos(GENERACION * TVB * D("0.03"))
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn
-    assert sum(1 for f in k.filas if f.ajuste_residuo) <= 1
+    assert k.bolsa_car_pnn == dinero(GENERACION * TVB * D("0.03"))
+    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn + k.diferencia
+    assert abs(k.diferencia) <= D("0.00002")
 
 
 def test_una_autoridad_con_s1_na_queda_registrada_sin_monto():

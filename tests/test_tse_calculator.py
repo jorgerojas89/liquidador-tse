@@ -22,10 +22,11 @@ from motor.liquidacion import liquidar_central
 from motor.parametros import ParametrosDecreto800
 from motor.tse_calculator import (
     AreaAutoridad,
+    RequiereRevision,
     TseCalculatorError,
     a_fraccion,
     calcular_razones_de_reparto,
-    centavos,
+    dinero,
 )
 
 D = Decimal
@@ -97,7 +98,7 @@ def test_f1_un_solo_beneficiario_recibe_la_bolsa_completa():
 def test_f1_tres_autoridades_reparto_proporcional():
     k = liquidar_central(D("50000000"), TVB, _delim(("CAR-A", D("5000")), ("CAR-B", D("3000")), ("PNN-C", D("2000"))))
     assert [f.razon for f in k.filas] == [Fraction(1, 2), Fraction(3, 10), Fraction(1, 5)]
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn
+    assert abs(k.diferencia) <= len(k.filas) * Fraction(1, 200000) + Fraction(1, 200000)
 
 
 def test_f1_s1_t_cero_lanza_error():
@@ -127,13 +128,11 @@ def test_f2_un_solo_beneficiario_recibe_la_bolsa_completa():
     assert k.filas[0].razon == 1 and k.filas[0].monto == k.bolsa_car_pnn
 
 
-def test_f2_s2_t_cero_con_paramo_usa_formula_1():
-    """El Decreto no define este caso; se usa la Fórmula 1 (supuesto operativo,
-    `ParametrosDecreto800.s2_t_cero_con_paramo`)."""
-    razones = calcular_razones_de_reparto(
-        [AreaAutoridad("CAR-A", D("6000"), D("0")), AreaAutoridad("CAR-B", D("4000"), D("0"))], hay_paramo=True)
-    assert {r.formula_aplicada for r in razones} == {1}
-    assert [r.razon for r in razones] == [Fraction(3, 5), Fraction(2, 5)]
+def test_f2_s2_t_cero_con_paramo_bloquea():
+    """Antes pasaba en silencio a la Fórmula 1 (Jorge, 2026-12-15: se bloquea)."""
+    with pytest.raises(RequiereRevision, match="Requiere revisión jurídica y del IGAC: S2_T = 0"):
+        calcular_razones_de_reparto(
+            [AreaAutoridad("CAR-A", D("6000"), D("0")), AreaAutoridad("CAR-B", D("4000"), D("0"))], hay_paramo=True)
 
 
 def test_f2_alpha_es_parametro_configurable_no_hardcodeado():
@@ -153,11 +152,18 @@ def test_sin_autoridades_lanza_error():
         liquidar_central(D("50000000"), TVB, _delim())
 
 
-def test_residuo_de_centavos_va_al_mayor_beneficiario():
-    k = liquidar_central(D("33333333"), TVB,
-                         _delim(("CAR-A", D("3333")), ("CAR-B", D("3333")), ("CAR-C", D("3334"))))
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn
-    assert [f.autoridad for f in k.filas if f.ajuste_residuo] in ([], ["CAR-C"])
+def test_no_se_asigna_residuo_a_nadie():
+    """Tres tercios: cada una recibe lo mismo, aunque la suma difiera de la
+    bolsa en la 5.ª cifra decimal. Esa diferencia se informa, no se reparte."""
+    k = liquidar_central(D("1"), D("100"), _delim(("CAR-A", D("1")), ("CAR-B", D("1")), ("CAR-C", D("1"))))
+    assert k.bolsa_car_pnn == D("3.00000") and {f.monto for f in k.filas} == {D("1.00000")} and k.diferencia == 0
+    k = liquidar_central(D("1"), D("33.33333"), _delim(("CAR-A", D("1")), ("CAR-B", D("1")), ("CAR-C", D("1"))))
+    assert {f.razon for f in k.filas} == {Fraction(1, 3)} and len({f.monto for f in k.filas}) == 1
+    k = liquidar_central(D("1"), D("10"), _delim(("CAR-A", D("1")), ("CAR-B", D("6"))))   # 0,3 × 1/7 y 6/7
+    assert [f.monto for f in k.filas] == [D("0.04286"), D("0.25714")] and k.diferencia == 0
+    k = liquidar_central(D("1"), D("10"), _delim(("A", D("1")), ("B", D("1")), ("C", D("5"))))
+    assert [f.monto for f in k.filas] == [D("0.04286"), D("0.04286"), D("0.21429")]
+    assert k.bolsa_car_pnn == D("0.30000") and k.diferencia == D("0.00001")
 
 
 # ---------------------------------------------------------------------------
@@ -165,23 +171,21 @@ def test_residuo_de_centavos_va_al_mayor_beneficiario():
 #
 # Con hectáreas redondas cualquier error de redondeo vale cero. Las
 # delimitaciones reales traen 5 decimales: estos casos usan cifras así.
-# Con razones exactas (decisión 2026-11-11) la única desviación posible es la
-# cuantización a centavos: medio centavo por autoridad, más el residuo que
-# recibe una sola (a lo sumo medio centavo por cada autoridad).
+# Con razones exactas la única desviación es expresar el dinero con 5 decimales.
 # ---------------------------------------------------------------------------
 
 IRREGULARES = (("CAR-A", D("12345.67891")), ("CAR-B", D("9876.54321")), ("PNN-C", D("7654.32109")))
 
 
 def _tope(n_autoridades: int) -> Fraction:
-    return Fraction(1, 200) * (n_autoridades + 1)
+    return Fraction(1, 200000)   # media unidad de la 5.ª cifra decimal de peso
 
 
 def test_precision_f1_ninguna_autoridad_se_desvia_mas_que_la_cuantizacion():
     k = liquidar_central(D("250000000"), TVB, _delim(*IRREGULARES))
     for f in k.filas:
         assert abs(Fraction(f.monto) - _exacto(k, f)) <= _tope(len(k.filas)), f.autoridad
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn
+    assert abs(k.diferencia) <= len(k.filas) * Fraction(1, 200000) + Fraction(1, 200000)
 
 
 def test_precision_f2_con_hectareas_irregulares():
@@ -190,20 +194,19 @@ def test_precision_f2_con_hectareas_irregulares():
     assert k.formula == 2
     for f in k.filas:
         assert abs(Fraction(f.monto) - _exacto(k, f)) <= _tope(len(k.filas)), f.autoridad
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn
+    assert abs(k.diferencia) <= len(k.filas) * Fraction(1, 200000) + Fraction(1, 200000)
 
 
-def test_precision_la_razon_exacta_reconstruye_el_monto_al_centavo():
+def test_precision_la_razon_exacta_reconstruye_el_monto():
     """Explicabilidad (regla 8): con la razón exacta a/b una CAR rehace su
-    monto a mano y le da el mismo centavo."""
+    monto a mano y le da la misma cifra."""
     k = liquidar_central(D("250000000"), TVB, _delim(*IRREGULARES))
     for f in k.filas:
-        if not f.ajuste_residuo:   # a esa fila se le sumó el residuo de centavos a propósito
-            assert f.monto == centavos(_exacto(k, f))
+        assert f.monto == dinero(_exacto(k, f))
 
 
-def test_exactitud_las_razones_suman_uno_sin_ajuste():
-    """Decisión de Jorge (2026-11-11): Σ razón = 1 sin residuo, también con
+def test_exactitud_las_participaciones_suman_uno():
+    """Σ relación de hectáreas = 1 exacto (Jorge, 2026-12-15), también con
     hectáreas irregulares, con Fórmula 2 y con un área diminuta."""
     for d in (
         _delim(*IRREGULARES),
@@ -220,4 +223,4 @@ def test_precision_muchas_autoridades_no_acumula_error():
     k = liquidar_central(D("250000000"), TVB, _delim(*areas))
     for f in k.filas:
         assert abs(Fraction(f.monto) - _exacto(k, f)) <= _tope(len(k.filas)), f.autoridad
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn
+    assert abs(k.diferencia) <= len(k.filas) * Fraction(1, 200000) + Fraction(1, 200000)

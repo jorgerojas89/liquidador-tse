@@ -17,9 +17,13 @@ IGAC el 11-11-2026) y que este módulo recoge:
   columna S2 (`trae_s2`) o no la trae (7 proyectos sin páramo). Dentro de la
   columna, una fila puede ser N/A.
 * Sin páramo, S2_i = S1_i, así que Fórmula 1 y Fórmula 2 dan lo mismo.
-* La fila «Autoridad ambiental urbana o área en litigio» no es una autoridad
-  del maestro. Su parte se calcula y se RETIENE sin asignar (sigla
-  `SIN_ASIGNAR`, decisión de Jorge, 2026-11-13): no se reparte entre las demás.
+* La fila «Autoridad ambiental urbana o área en litigio» (sigla
+  `NO_ATRIBUIBLE`) NO PARTICIPA en el reparto (Jorge, 2026-12-15; reemplaza la
+  retención del 2026-11-13). Los únicos sujetos activos del 3 % son las CAR y
+  Parques: S1_T y S2_T se recalculan sumando solo esas filas, cada una por
+  separado, y entre ellas se distribuye el 100 %. No se usa el total del IGAC
+  como denominador ni se divide el resultado por (1 − % excluido): con páramo
+  da otra cifra. La fila y sus hectáreas se conservan tal cual, con 0 % y $ 0.
 * En las 37, la suma de las filas es exactamente la fila TOTAL de la tabla por
   autoridad. Esa fila TOTAL es el `s1_t_declarado` / `s2_t_declarado` contra
   el que se valida. (El cuadro de áreas totales de la primera página puede
@@ -33,9 +37,35 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 
 from motor.parametros import ParametrosDecreto800, PARAMETROS_VIGENTES
-from motor.tse_calculator import AreaAutoridad, RazonReparto, calcular_razones_de_reparto, presentar
+from motor.tse_calculator import (
+    NO_ATRIBUIBLE, REQUIERE_REVISION, AreaAutoridad, RazonReparto, RequiereRevision,
+    calcular_razones_de_reparto, presentar,
+)
 
-SIN_ASIGNAR = "SIN_ASIGNAR"
+# --- área no atribuible a un sujeto activo (Jorge, 2026-12-15) ---------------------
+TEXTO_NO_ATRIBUIBLE = "Área no atribuible a un sujeto activo: no participa en la distribución"
+TIPOS_AREA = {"urbana": "Autoridad ambiental urbana", "litigio": "Área en litigio", "por_aclarar": "Por aclarar"}
+NOTA_LITIGIO = "Si se define la jurisdicción, el IGAC debe actualizar la delimitación."
+
+# «Criterio aplicado»: se muestra en la app, el XLSX y el PDF.
+CRITERIO_REGLA = (
+    "Los únicos sujetos activos del 3 % son las corporaciones autónomas regionales (incluidas las de desarrollo "
+    "sostenible) y Parques Nacionales Naturales. El área que el IGAC identifica como «autoridad ambiental urbana o "
+    "área en litigio» no participa en la distribución: se excluye de S1_T y de S2_T por separado y el 3 % completo "
+    "se distribuye entre las CAR y Parques.")
+CRITERIO_SOPORTES = (
+    ("Art. 45 de la Ley 99 de 1993, numeral 1 (mod. art. 24 de la Ley 1930 de 2018)",
+     "Define a las CAR y a Parques Nacionales Naturales como destinatarios del 3 %."),
+    ("Concepto OAJ 13002025E2014184 del 02/05/2025, p. 3",
+     "No es correcto incluir a las autoridades ambientales municipales o distritales en el cálculo de áreas "
+     "traslapadas para el 3 %."),
+    ("Oficio ONVS 11012023E2011856 del 26/04/2023, pp. 6-7 (ENEL, Betania, área en litigio)",
+     "Las áreas no atribuibles no se tienen en cuenta y la transferencia se hace completa. Trata del componente "
+     "municipal; para el 3 % ambiental se aplica por extensión."),
+    ("Oficio ONVS 11012026E2045820 del 25/11/2026, p. 3",
+     "Las proporciones distribuyen la obligación, pero no la reducen."),
+)
+
 CERO = Decimal("0")
 NA = "N/A"
 
@@ -85,10 +115,20 @@ def texto_colombiano(valor: Decimal | None, decimales: int = 5) -> str:
 
 @dataclass(frozen=True)
 class FilaDelimitacion:
-    autoridad: str                      # sigla del maestro, o SIN_ASIGNAR
+    autoridad: str                      # sigla del maestro, o NO_ATRIBUIBLE
     s1_ha: Decimal | None = None        # None = N/A en la delimitación
     s2_ha: Decimal | None = None
     porcentaje: Fraction | None = None  # solo modo porcentaje
+    tipo_area: str | None = None        # solo NO_ATRIBUIBLE: clave de TIPOS_AREA
+    alerta: str | None = None           # solo NO_ATRIBUIBLE: informativa, no retiene dinero
+
+    @property
+    def participa(self) -> bool:
+        return self.autoridad != NO_ATRIBUIBLE
+
+    @property
+    def tiene_area(self) -> bool:
+        return bool(self.s1_ha or self.s2_ha or self.porcentaje)
 
 
 @dataclass(frozen=True)
@@ -161,8 +201,10 @@ def validar(
         if f.autoridad in vistas:
             E(f"La autoridad {f.autoridad} aparece dos veces.")
         vistas.add(f.autoridad)
-        if f.autoridad != SIN_ASIGNAR and f.autoridad not in autoridades_validas:
+        if f.participa and f.autoridad not in autoridades_validas:
             E(f"La autoridad «{f.autoridad}» no existe en el maestro de autoridades.")
+        if not f.participa and f.tipo_area is not None and f.tipo_area not in TIPOS_AREA:
+            E(f"Tipo de área no atribuible desconocido: «{f.tipo_area}».")
 
     if d.modo == "porcentaje":
         _validar_porcentajes(d, E)
@@ -172,13 +214,35 @@ def validar(
         E(f"Modo desconocido: {d.modo}")
 
     if r.ok:
-        for rz in razones(d):
-            if rz.autoridad_id == SIN_ASIGNAR and rz.razon > 0:
-                A(f"El {texto_colombiano(rz.porcentaje, 5)} % corresponde a «autoridad ambiental urbana "
-                  f"o área en litigio»: se calcula y queda retenido sin asignar.")
+        try:
+            calculadas = razones(d)
+        except RequiereRevision as e:
+            E(str(e))
+            return r
+        for f, rz in zip(d.filas, calculadas):
+            if not f.participa:
+                r.avisos.extend(notas_no_atribuible(f))
             elif rz.razon == 0:
                 A(f"{rz.autoridad_id} figura en la delimitación sin área que reparta: 0 %.")
     return r
+
+
+def nombre_tipo(f) -> str:
+    return TIPOS_AREA[f.tipo_area or "por_aclarar"]
+
+
+def notas_no_atribuible(f: FilaDelimitacion) -> list[str]:
+    """Textos informativos de la fila no atribuible. Ninguno retiene dinero."""
+    if not f.tiene_area:
+        return [f"{TEXTO_NO_ATRIBUIBLE} (tipo: {nombre_tipo(f).lower()}). No tiene área en S1 ni en S2, así que "
+                f"excluirla no cambia el reparto."]
+    notas = [f"{TEXTO_NO_ATRIBUIBLE} (tipo: {nombre_tipo(f).lower()}). Recibe 0 % y $ 0; el 3 % completo se "
+             f"distribuye entre las CAR y Parques."]
+    if f.tipo_area == "litigio":
+        notas.append(NOTA_LITIGIO)
+    if f.alerta:
+        notas.append(f.alerta)
+    return notas
 
 
 def _validar_porcentajes(d: Delimitacion, E) -> None:
@@ -209,10 +273,6 @@ def _validar_hectareas(d: Delimitacion, E, A) -> None:
 
     s1_t = sum((_ha(f.s1_ha) for f in d.filas), CERO)
     s2_t = sum((_ha(f.s2_ha) for f in d.filas), CERO)
-    if s1_t <= 0:
-        E("S1_T = 0: ninguna autoridad tiene área de intersección; no hay nada que repartir.")
-    if d.trae_s2 and s2_t <= 0:
-        E("La delimitación trae columna S2 pero S2_T = 0.")
 
     for nombre, suma, declarado in (("S1", s1_t, d.s1_t_declarado), ("S2", s2_t, d.s2_t_declarado)):
         if nombre == "S2" and not d.trae_s2:
@@ -237,19 +297,48 @@ def _validar_hectareas(d: Delimitacion, E, A) -> None:
 # Razones de reparto
 # ---------------------------------------------------------------------------
 
-def razones(d: Delimitacion, parametros: ParametrosDecreto800 = PARAMETROS_VIGENTES) -> list[RazonReparto]:
-    """Razón exacta de cada fila (Σ = 1). En hectáreas aplica el Decreto 800:
-    Fórmula 2 si la delimitación trae S2; si no, Fórmula 1. N/A = 0 ha."""
+def _exactas(d: Delimitacion, filas, parametros: ParametrosDecreto800) -> list[Fraction]:
+    """Razón exacta de cada una de `filas`, que son las que entran al
+    denominador (Σ = 1). En hectáreas aplica el Decreto 800: Fórmula 2 si la
+    delimitación trae S2; si no, Fórmula 1. N/A = 0 ha."""
     if d.modo == "porcentaje":
-        out = []
-        for f in d.filas:
-            razon = Fraction(f.porcentaje) / 100
-            out.append(RazonReparto(f.autoridad, razon, presentar(razon * 100, parametros.decimales_precision), 0))
-        if sum((x.razon for x in out), Fraction(0)) != 1:
+        salida = [Fraction(f.porcentaje) / 100 for f in filas]
+        if sum(salida, Fraction(0)) != 1:
             raise ValueError("Los porcentajes no suman 100 %.")
-        return out
-    areas = [AreaAutoridad(f.autoridad, _ha(f.s1_ha), _ha(f.s2_ha)) for f in d.filas]
-    return calcular_razones_de_reparto(areas, hay_paramo=d.trae_s2, parametros=parametros)
+        return salida
+    areas = [AreaAutoridad(f.autoridad, _ha(f.s1_ha), _ha(f.s2_ha)) for f in filas]
+    return [r.razon for r in calcular_razones_de_reparto(areas, hay_paramo=d.trae_s2, parametros=parametros)]
+
+
+def razones(d: Delimitacion, parametros: ParametrosDecreto800 = PARAMETROS_VIGENTES) -> list[RazonReparto]:
+    """Participación APLICADA de cada fila en el 3 %, en el orden de las filas.
+
+    Solo entran CAR y Parques: S1_T y S2_T se suman sin el área no atribuible,
+    que queda en 0. La razón es la relación exacta de hectáreas (Σ = 1); el
+    porcentaje es solo de referencia."""
+    activas = [f for f in d.filas if f.participa]
+    if d.filas and not activas:
+        raise RequiereRevision(f"{REQUIERE_REVISION}: la delimitación no trae ninguna CAR ni Parque Nacional.")
+    if d.modo == "porcentaje" and any(not f.participa and f.porcentaje for f in d.filas):
+        raise RequiereRevision(
+            f"{REQUIERE_REVISION}: la delimitación trae porcentajes y una parte no atribuible. Para excluirla hay "
+            f"que recalcular S1 y S2 por separado, y eso exige las hectáreas.")
+    exactas = iter(_exactas(d, activas, parametros))
+    n = formula(d) or 0
+    salida = []
+    for f in d.filas:
+        r = next(exactas) if f.participa else Fraction(0)
+        salida.append(RazonReparto(f.autoridad, r, presentar(r * 100, parametros.decimales_precision), n))
+    return salida
+
+
+def porcentajes_igac(d: Delimitacion, parametros: ParametrosDecreto800 = PARAMETROS_VIGENTES) -> list[Decimal | None]:
+    """«% con todas las áreas (IGAC)»: lo que daría la fórmula si la fila no
+    atribuible contara. Es INFORMATIVO, no liquida. None = no se puede calcular."""
+    try:
+        return [presentar(r * 100, parametros.decimales_precision) for r in _exactas(d, d.filas, parametros)]
+    except (RequiereRevision, ValueError):
+        return [None] * len(d.filas)
 
 
 def formula(d: Delimitacion) -> int | None:

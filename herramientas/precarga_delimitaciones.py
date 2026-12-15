@@ -94,7 +94,7 @@ def _tabla_por_autoridad(texto: str) -> tuple[list[dict], list[str]]:
 
 def _sigla(nombre_igac: str, maestro) -> str:
     if nombre_igac.startswith("Autoridad ambiental"):
-        return "SIN_ASIGNAR"
+        return "NO_ATRIBUIBLE"
     parentesis = re.findall(r"\(([^)]*)\)", nombre_igac)
     if not parentesis:
         return ""
@@ -163,6 +163,7 @@ def _si(texto: str) -> bool:
 
 def cargar(ruta_bd: Path | None = None) -> None:
     from datos import repositorio as repo
+    from datos.areas_no_atribuibles import clasificar
     from datos.maestro_autoridades import cargar_maestro
     from motor.delimitacion import numero_desde_texto as num
 
@@ -206,8 +207,9 @@ def cargar(ruta_bd: Path | None = None) -> None:
             shutil.copy2(origen, destino)
         repo.crear_delimitacion(
             con, pid, radicado, c["fecha_documento"], VIGENCIA_DELIMITACIONES_POR_DEFECTO, "hectareas",
-            [{"autoridad": g["autoridad_sigla"].strip(),
-              "s1_ha": num(g["s1_ha"]), "s2_ha": num(g["s2_ha"])} for g in grupo],
+            [{"autoridad": g["autoridad_sigla"].strip(), "s1_ha": num(g["s1_ha"]), "s2_ha": num(g["s2_ha"]),
+              # solo se guardan en la fila no atribuible
+              "tipo_area": clasificar(radicado)[0], "alerta": clasificar(radicado)[1]} for g in grupo],
             pdf_nombre=c["archivo_pdf"], pdf_ruta=str(destino.relative_to(RAIZ)), pdf_sha256=_sha256(destino),
             trae_s2=_si(c["trae_s2"]), paramo_declarado=_si(c["paramo_declarado"]),
             s1_t_declarado=num(c["s1_t_declarado"]), s2_t_declarado=num(c["s2_t_declarado"]),

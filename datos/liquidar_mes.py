@@ -11,7 +11,7 @@ reparten igual, y cita todos los radicados.
 
 Una central queda **sin monto** (nunca en cero ni estimada, regla 2) cuando:
   sin central · sin delimitación · mes parcial sin dato diario · reparto distinto ·
-  sin generación · mes incompleto · sin TVB · bajo el umbral ·
+  requiere revisión jurídica y del IGAC · sin generación · mes incompleto · sin TVB · bajo el umbral ·
   sujeción sin determinar.
 
 **Mes parcial** (Jorge, 2026-11-14; reemplaza «solo meses completos»): si una
@@ -33,6 +33,7 @@ from datos import repositorio as repo
 from motor import delimitacion as dm
 from motor.liquidacion import LiquidacionCentral, liquidar_central
 from motor.parametros import PARAMETROS_VIGENTES, ParametrosDecreto800
+from motor.tse_calculator import REQUIERE_REVISION, RequiereRevision
 
 LIQUIDADA = "liquidada"
 SIN_GENERACION = "Sin generación"   # rótulo de una central liquidada con 0 kWh (Jorge, 2026-11-15)
@@ -41,6 +42,7 @@ MOTIVOS = {
     "sin_delimitacion": "Sin delimitación vigente",
     "sin_dato_diario": "Mes parcial sin generación por día",
     "reparto_distinto": "Reparto distinto en una central compartida",
+    "requiere_revision": REQUIERE_REVISION,
     "sin_generacion": "Sin generación de XM",
     "mes_incompleto": "Mes incompleto en XM",
     "sin_tvb": "Sin TVB del año",
@@ -135,13 +137,13 @@ class MesCalculado:
         return None if not cs else "oficial" if cs == {"oficial"} else "preliminar"
 
     def total(self, campo: str) -> Decimal:
-        return sum((getattr(c.calculo, campo) for c in self.liquidadas), Decimal("0.00"))
+        return sum((getattr(c.calculo, campo) for c in self.liquidadas), Decimal("0.00000"))
 
     def por_autoridad(self) -> dict[str, Decimal]:
         salida: dict[str, Decimal] = {}
         for c in self.liquidadas:
-            for f in c.calculo.filas:
-                salida[f.autoridad] = salida.get(f.autoridad, Decimal("0.00")) + f.monto
+            for f in (x for x in c.calculo.filas if x.participa):
+                salida[f.autoridad] = salida.get(f.autoridad, Decimal("0.00000")) + f.monto
         return dict(sorted(salida.items()))
 
 
@@ -160,9 +162,9 @@ def _generacion(con, codigo: str, periodo: str, dia_desde: int = 1):
         return dict(repo.generacion_para(con, codigo, periodo, caracter))
     try:
         return leer("oficial"), "oficial"
-    except repo.MesIncompleto:
-        raise
     except repo.SinGeneracion:
+        # Incluye MesIncompleto: una TXF que no cubre el mes no tapa a una preliminar
+        # que sí lo cubre. Si ninguna lo cubre, esta lectura vuelve a dar MesIncompleto.
         return leer("preliminar"), "preliminar"
 
 
@@ -220,7 +222,10 @@ def _calcular_central(con, c: CentralMes, proyectos, periodo, anio, tvb, paramet
                 f"NO quedan liquidados aquí: la aplicación liquida un solo tramo por mes. Para no dejar días "
                 f"sin liquidar, una delimitación que reemplaza a otra debería regir desde el día 1.")
     memorias = [repo.delimitacion_en_memoria(con, d["id"]) for d in c.delimitaciones]
-    repartos = [{r.autoridad_id: r.razon for r in dm.razones(m) if r.razon} for m in memorias]
+    try:
+        repartos = [{r.autoridad_id: r.razon for r in dm.razones(m, parametros) if r.razon} for m in memorias]
+    except RequiereRevision as e:
+        return _no(c, "requiere_revision", str(e))
     if any(r != repartos[0] for r in repartos[1:]):
         return _no(c, "reparto_distinto",
                    "Las delimitaciones de la central reparten distinto: XM da una sola generación y no se "
@@ -272,9 +277,9 @@ def _calcular_central(con, c: CentralMes, proyectos, periodo, anio, tvb, paramet
     if len(c.delimitaciones) > 1:
         c.alertas.append(f"Central compartida: se liquida una vez con la generación de {c.codigo} y la "
                          f"respaldan {len(c.delimitaciones)} delimitaciones con el mismo reparto.")
-    if c.calculo.retenido > 0:
-        c.alertas.append("Parte de la bolsa corresponde a «autoridad ambiental urbana o área en litigio»: "
-                         "se calcula y queda retenida sin asignar.")
+    for f in memorias[0].filas:
+        if not f.participa:
+            c.alertas.extend(dm.notas_no_atribuible(f))
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +315,8 @@ def _para_guardar(mes: MesCalculado, c: CentralMes) -> tuple[dict, list[dict], l
         "dia_desde": c.dia_desde if c.parcial else None, "dia_hasta": c.dia_hasta if c.parcial else None,
     }
     filas = [{"autoridad": f.autoridad, "s1_ha": f.s1_ha, "s2_ha": f.s2_ha, "razon": f.razon,
-              "porcentaje_mostrado": f.porcentaje, "monto": f.monto, "ajuste_residuo": f.ajuste_residuo}
+              "porcentaje_mostrado": f.porcentaje, "monto": f.monto,
+              "porcentaje_igac": f.porcentaje_igac, "tipo_area": f.tipo_area}
              for f in k.filas]
     return cabecera, filas, [d["id"] for d in c.delimitaciones]
 
@@ -379,6 +385,13 @@ def no_liquidadas_de_lo_guardado(mes: MesCalculado, guardadas: list[dict]) -> li
         else:
             salida.append(SinLiquidacionGuardada(c.nombre, c.codigo, c.motivo, c.detalle))
     return salida
+
+
+def con_criterio_anterior(guardadas: list[dict]) -> list[str]:
+    """Centrales guardadas antes del 2026-12-15 con una parte retenida: lo
+    guardado no distribuye el 3 % completo. Hay que volver a guardarlas."""
+    return [" + ".join(g["proyectos"]) for g in guardadas
+            if any(f["autoridad_sigla"] == dm.NO_ATRIBUIBLE and Decimal(f["monto"]) != 0 for f in g["filas"])]
 
 
 def avisos_de_lo_guardado(con, mes: MesCalculado, guardadas: list[dict]) -> list[str]:

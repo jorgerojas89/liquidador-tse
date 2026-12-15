@@ -44,6 +44,9 @@ Cómo sale `pct_i`:
 
 La fórmula la decide lo que se digitó de la delimitación, no la aplicación.
 
+S1_T y S2_T son la suma de las filas de **CAR y Parques**, no el total del
+IGAC: el área no atribuible no participa (ver «Área no atribuible», 2026-12-15).
+
 ### Formato real de las delimitaciones (resuelto el 2026-11-13)
 
 Llegaron 37 delimitaciones del IGAC bajo el Decreto 800 (radicadas el
@@ -61,10 +64,10 @@ por autoridad**, nunca porcentajes. Se captura en modo `hectareas`; el modo
 - La fila TOTAL de la tabla por autoridad suma exacto las filas en las 37; es
   el total declarado contra el que se valida. El cuadro de la primera página
   puede diferir en la 5.ª cifra (Guavio: 108.297,21900 contra 108.297,21898).
-- **«Autoridad ambiental urbana o área en litigio»** (Jorge, 2026-11-13): su
-  parte se calcula y se **retiene sin asignar** (sigla `SIN_ASIGNAR`); no se
-  reparte entre las demás. Tiene área en Betania (0,49 % del 3 %),
-  Minicentral Manantiales y PCH La Ayurá (≈46 %).
+- **«Autoridad ambiental urbana o área en litigio»**: no participa en el
+  reparto (sigla `NO_ATRIBUIBLE`; Jorge, 2026-12-15, reemplaza la retención del
+  2026-11-13). Tiene área en S1 o S2 en Betania, Minicentral Manantiales y PCH
+  La Ayurá; en otras seis figura sin área y no cambia nada.
 - **Los PDF no traen fecha de vigencia** (Jorge, 2026-11-13): se digita por
   delimitación; es obligatoria para confirmar, no para guardar un borrador.
 
@@ -96,15 +99,16 @@ y nada liquida hasta que se confirme cada una contra su PDF.
    exacto (fracciones); hectáreas > 0 o N/A; S2_i ≥ S1_i (N/A = 0); columna S2
    presente o ausente; Σ filas = total declarado; páramo declarado ⇒ trae S2,
    sin páramo ⇒ S2_i = S1_i; autoridad existente en el maestro (o
-   `SIN_ASIGNAR`); proyecto enlazado a una central de XM; fecha de vigencia;
+   `NO_ATRIBUIBLE`); proyecto enlazado a una central de XM; fecha de vigencia;
    PDF adjunto. Si no cuadra, se muestra la diferencia: la app no ajusta sola.
-5. **Precisión.** `Decimal` o `Fraction` siempre, `float` nunca. Las razones
-   son **fracciones exactas** (a/b) y suman 1 sin residuo; los 5 decimales son
-   solo de presentación (decisión de Jorge, 2026-11-11: se aparta a sabiendas
-   de la letra del parágrafo 2° del Decreto 800, que redondea los cálculos
-   intermedios). En modo `porcentaje` se acepta el valor como a/b. Montos
-   cuantizados una sola vez a centavos con ROUND_HALF_UP; el residuo de
-   centavos va al beneficiario de mayor participación y queda registrado.
+5. **Precisión.** `Decimal` o `Fraction` siempre, `float` nunca. Las fórmulas se
+   calculan con la **relación exacta de hectáreas** del IGAC (fracciones a/b, que
+   suman 1). El Decreto 800 habla de 5 decimales pero no prohíbe las fracciones
+   (Jorge, 2026-12-15). El % con 5 decimales es **solo de referencia**. El
+   **dinero va con 5 decimales y sin asignar residuos**: la app no le suma ni le
+   resta nada a ninguna autoridad; cada entidad aproxima. Si la suma difiere de
+   la bolsa en la última cifra, se informa (`LiquidacionCentral.diferencia`).
+   En modo `porcentaje` se acepta el valor como a/b.
 6. **α, 6% y 3% centralizados** en un único archivo de parámetros versionado.
 7. **Trazabilidad.** Cada liquidación guarda: hash SHA-256 del archivo de XM,
    TVB y año aplicados, identificador y hash del PDF de la delimitación,
@@ -147,7 +151,9 @@ cambia el valor de ninguna autoridad. Reglas (esquema v3):
 
 1. **Delimitaciones** — lista por proyecto con estado; formulario de captura
    (proyecto, radicado, fecha, vigencia, modo, filas por autoridad, PDF adjunto);
-   tabla de % resultante; botón confirmar.
+   tabla de % resultante; botón confirmar. Desde el 2026-12-15, en dos vistas:
+   la lista (elegir) y el detalle de una sola (revisar), con «Volver a la lista»,
+   Anterior/Siguiente y la abierta en la dirección (`?id=`).
 2. **Generación XM** — subir el Excel mensual/anual de XM; ver qué centrales
    reconoció, cuáles no cruzan con un proyecto y cuáles quedan bajo el umbral.
 3. **Liquidación** — elegir periodo; tabla proyecto × autoridad con monto;
@@ -259,6 +265,55 @@ completo, Docker, migraciones Alembic, simulador, dashboard, vista pública.
 - `exigir_delimitacion`/`delimitacion_aplicable` conservan el sentido «rige el
   mes completo» (los usa la proyección, que solo estima meses completos).
 
+### Área no atribuible a un sujeto activo (Jorge, 2026-12-15)
+
+La fila del IGAC «Autoridad ambiental urbana o área en litigio» **no participa
+en el reparto**. Los únicos sujetos activos del 3 % son las CAR y Parques: entre
+ellos se distribuye el 100 % y **nada queda retenido**. No se asigna a ninguna
+autoridad (ni CORANTIOQUIA, ni AMVA, ni CAM, ni CRC).
+
+- **Cálculo** (`motor.delimitacion.razones`): S1_T y S2_T se suman solo con CAR
+  y Parques, **cada uno por separado**. Prohibido repartir lo excluido a
+  prorrata o dividir por (1 − % excluido): con páramo da otra cifra.
+- **Bloqueo** (`RequiereRevision`): si S1_T o S2_T de CAR y Parques es 0 y la
+  fórmula lo necesita, la central sale sin monto con «Requiere revisión jurídica
+  y del IGAC». Igual si la delimitación viene en porcentajes con una parte no
+  atribuible. Ya no se pasa a la Fórmula 1 cuando S2_T = 0.
+- **Se conserva la fila** con sus hectáreas, 0 % y $ 0, y su tipo: `urbana`,
+  `litigio` o `por_aclarar` (`datos/areas_no_atribuibles.py`: La Ayurá urbana,
+  Betania litigio, las demás por aclarar). Las alertas solo informan.
+- **Dos columnas**: «% con todas las áreas (IGAC)», informativa, y «% aplicado
+  (solo CAR y PNN)», la participación de cada autoridad. Las dos son de
+  referencia: se liquida con la fracción exacta.
+- **Soporte** («Criterio aplicado», `CRITERIO_SOPORTES`): art. 45 Ley 99,
+  concepto OAJ 13002025E2014184, oficios ONVS 11012023E2011856 (municipal; para
+  el 3 % ambiental, por extensión) y 11012026E2045820 (las proporciones
+  distribuyen la obligación, no la reducen; **no** ordena excluir áreas).
+- **Si el IGAC define el litigio**: se registra la nueva delimitación, que rige
+  desde su vigencia. Los meses guardados no se recalculan solos.
+- **Componente municipal**: la app sigue sin liquidarlo. `motor/municipal.py`
+  solo fija la regla (se excluye lo que no tiene municipio; el suelo urbano no).
+- **Esquema v7**: cambia la sigla y agrega `tipo_area`, `alerta` y
+  `porcentaje_igac`. Al abrir una base anterior se migra sola y deja una copia
+  (`…-respaldo-v6-antes-v7-FECHA.db`). Lo guardado con parte retenida no se
+  toca; se debe volver a guardar para exportarlo. Parámetros: `v3`.
+- Pruebas: `tests/test_area_no_atribuible.py` (casos A a D).
+
+### Ajustes de interfaz (2026-12-15)
+
+- **Tablas que ordenan por la cifra**: `paginas/comun.tabla` guarda el `Decimal`
+  exacto (va al navegador como `decimal128`, nunca float) y pinta el formato
+  colombiano con un Styler. Al hacer clic en «Monto» ordena por el valor, no
+  por el texto. En hectáreas, vacío se muestra «N/A».
+- **Liquidación**: el periodo va junto a las métricas y «Guardar» quedó arriba,
+  en una franja con el carácter (oficial/preliminar) y el estado de lo guardado.
+- **Enlaces entre pantallas** (`comun.ir_a`): cada aviso que dice «hágalo en
+  otra pantalla» lleva el enlace (falta TVB → Parámetros, nada guardado →
+  Liquidación, sin XM → Generación XM, sin central → Delimitaciones).
+- **Vistas con conteo** («No liquidados (1)», «Umbral (32)»); las opciones del
+  `segmented_control` no cambian, el número sale de `format_func`.
+- **Generación XM**: el cargue va plegado cuando ya hay archivos cargados.
+
 ### Proyecciones (capacidad nueva, Jorge 2026-11-14)
 
 Jorge pidió estimar ingresos futuros; es la única excepción a «sin simulador» y
@@ -302,6 +357,22 @@ se ve en Liquidación (columna de generación, aviso y paso a paso), en Exportar
 cuando la central no trae ningún día del tramo (Guacaica en la revisión de
 `docs/revision-2026-11.md`). Una central sin fila en **todo** el mes sigue en
 «No liquidados», sin monto.
+
+### Versión 1.0 (2026-12-15)
+
+- **TXF incompleta** (`liquidar_mes._generacion`): ya no tapa a una preliminar que
+  cubre el mes entero. Se liquida con la preliminar, rotulada así; si ninguna
+  cubre el mes, sigue en «No liquidados».
+- **Base ocupada** (`paginas/comun.aviso_de_base`): un error de SQLite se explica
+  en español. Envuelve todas las pantallas desde `app.py`; los diálogos llevan el
+  decorador aparte, porque Streamlit los vuelve a ejecutar sin pasar por `app.py`.
+  Se esperan 15 s antes de avisar (`repo.ESPERA_BASE_OCUPADA`).
+- **Librerías fijas**: `requirements.txt` (directas) y `requirements.lock` (todo
+  el entorno). El servidor se instala con el `.lock`.
+- Pruebas: `tests/test_fallos_v1.py`; incluye abrir las seis pantallas. Son 174.
+- **Plan de versiones en discusión, sin aprobar**: 2.0 consulta pública de solo
+  lectura, 3.0 calculadora pública, 4.0 trabajo en equipo. «Qué NO es» sigue vigente.
+- Respaldo automático del servidor: aplazado por Jorge a enero de 2027.
 
 ### Fallos corregidos el 2026-11-15 (revisión de código)
 
@@ -357,8 +428,9 @@ cuando la central no trae ningún día del tramo (Guacaica en la revisión de
 - ✅ Centrales de XM (Jorge, 2026-11-14): los 37 proyectos quedaron enlazados
   (`precarga_proyectos.csv`). Mocorongo → RGR1, PCH Porce III → 2S8U,
   PCH La Ayurá → AYR1.
-- Definir con la ONVS a quién va la parte `SIN_ASIGNAR` (sobre todo PCH La Ayurá).
-  El residuo de centavos ya nunca cae en `SIN_ASIGNAR` (`_ajustar_residuo`, 2026-11-13).
+- Aclarar con el IGAC: PCH La Ayurá (unas 261 ha que parecen de El Retiro) y
+  Minicentral Manantiales (es páramo, no suelo urbano). Si el área resulta de
+  una CAR, la nueva delimitación cambia el reparto.
 - **XM 2026** (Jorge, 2026-11-14): `insumos/xm-generacion/Generacion_(kWh)_2026.xlsx`.
   Las delimitaciones rigen **hacia adelante, no hacia atrás**: la generación
   de 2026 anterior a la vigencia es **dato histórico**, no se liquida con
@@ -391,7 +463,7 @@ cuando la central no trae ningún día del tramo (Guacaica en la revisión de
   pasaron a `docs/historico/`.
 - SQLite dentro de OneDrive: funciona en el Mac, pero si hay errores de
   sincronización, apuntar `LIQUIDADOR_BD` a una ruta fuera de OneDrive.
-- Confirmar con la ONVS la regla del residuo de centavos (hoy: al mayor beneficiario).
+- ✅ Residuo de centavos: ya no se asigna a nadie; dinero con 5 decimales (Jorge, 2026-12-15).
 - Maestro oficial de centrales con capacidad nominal (hoy se aproxima).
 - Resoluciones CREG que respaldan la serie TVB. **Discrepancia encontrada el
   2026-11-15**: `TVB Consolidado.rtf` (la serie que carga Parámetros) y los
@@ -402,6 +474,6 @@ cuando la central no trae ningún día del tramo (Guacaica en la revisión de
   Definir cuál fuente manda. Los .xls de 2018-2021 no se pueden leer con openpyxl.
 - El proyecto «TSE ALL» de Claude no se pudo leer al escribir esto: si tiene
   decisiones que cambian algo de lo anterior, pegarlas en el proyecto nuevo.
-- ✅ Python 3.12: las pruebas (145 tras retirar el código sin uso: los 33 casos del orquestador viejo quedaron en 19 contra el motor real; 160 con «Sin generación»; 158 con los fallos menores del 2026-11-15; 152 con los fallos; 144 con mes parcial; 137 con proyecciones; 127 al paso 6; 108 al paso 4) y las pantallas pasan con Python 3.12.16 y las
+- ✅ Python 3.12: las pruebas (174 en la 1.0; 166 con el área no atribuible, 2026-12-15; 145 tras retirar el código sin uso: los 33 casos del orquestador viejo quedaron en 19 contra el motor real; 160 con «Sin generación»; 158 con los fallos menores del 2026-11-15; 152 con los fallos; 144 con mes parcial; 137 con proyecciones; 127 al paso 6; 108 al paso 4) y las pantallas pasan con Python 3.12.16 y las
   dependencias de `requirements.txt` instaladas desde cero (2026-11-13). En el
   Mac basta crear el entorno con 3.12.

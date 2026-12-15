@@ -9,10 +9,9 @@ from __future__ import annotations
 import hashlib
 from datetime import date
 
-import pandas as pd
 import streamlit as st
 
-from paginas.comun import conexion, repo
+from paginas.comun import conexion, criterio_aplicado, repo, tabla
 from datos.parse_creg_tvb import parsear_tvb_consolidado_rtf
 from datos.rutas import dir_creg
 from motor.delimitacion import NumeroInvalido, numero_desde_texto, texto_colombiano
@@ -34,10 +33,10 @@ liquidados = {r[0]: r[1] for r in con.execute(
     "SELECT tvb_anio, count(*) FROM liquidaciones GROUP BY tvb_anio")}
 
 if serie:
-    st.dataframe(pd.DataFrame([{
-        "Año": t["anio"], "TVB ($/kWh)": texto_colombiano(repo.a_decimal(t["pesos_kwh"]), 5),
+    st.dataframe(tabla([{
+        "Año": t["anio"], "TVB ($/kWh)": repo.a_decimal(t["pesos_kwh"]),
         "Fuente": t["fuente"], "Liquidaciones que la usan": liquidados.get(t["anio"], 0),
-    } for t in serie]), hide_index=True, width="stretch", height="content",
+    } for t in serie], cifras=("TVB ($/kWh)",)), hide_index=True, width="stretch", height="content",
         column_config={"Año": st.column_config.NumberColumn(format="%d")},
         alt="Serie de la tarifa de venta en bloque por año")
 else:
@@ -135,8 +134,10 @@ st.table([
      "Norma": "Art. 45 de la Ley 99 de 1993"},
     {"Parámetro": "Tipos de generación que suman al umbral", "Valor": ", ".join(t.capitalize() for t in P.tipos_generacion_del_umbral),
      "Norma": "Hoja «Empresas Sujetos activos» de XM; por confirmar con la ONVS"},
-    {"Parámetro": "Participaciones", "Valor": "Fracciones exactas; 5 decimales solo para mostrar",
-     "Norma": "Parágrafo 2.º del art. 2.2.9.2.1.2 (lectura decidida el 11/11/2026)"},
-    {"Parámetro": "Montos", "Valor": "A centavos, mitad hacia arriba; el residuo va al mayor beneficiario",
-     "Norma": "Supuesto operativo, por confirmar con la ONVS"},
+    {"Parámetro": "Participaciones", "Valor": "Relación exacta de hectáreas del IGAC (fracción); el % es solo de referencia",
+     "Norma": "Art. 2.2.9.2.1.5, numeral 1. El parágrafo 2.º del art. 2.2.9.2.1.2 habla de 5 decimales y no prohíbe las fracciones"},
+    {"Parámetro": "Montos", "Valor": "Con 5 decimales, sin asignar residuos a ninguna autoridad",
+     "Norma": "Cada entidad aproxima los pesos (criterio del 15/12/2026)"},
 ], border="horizontal")
+
+criterio_aplicado()

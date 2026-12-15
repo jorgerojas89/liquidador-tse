@@ -21,16 +21,17 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from motor.delimitacion import SIN_ASIGNAR, texto_colombiano
+from motor.delimitacion import (
+    CRITERIO_REGLA, CRITERIO_SOPORTES, NO_ATRIBUIBLE, NOTA_LITIGIO, TEXTO_NO_ATRIBUIBLE, TIPOS_AREA, texto_colombiano,
+)
 from motor.liquidacion import CITA_BOLSA, CITA_FORMULA, CITA_TSE, CITA_UMBRAL, CITA_VENTAS
 from motor.parametros import PARAMETROS_VIGENTES, ParametrosDecreto800
-from motor.tse_calculator import centavos
+from motor.tse_calculator import dinero
 
 MESES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre",
          "octubre", "noviembre", "diciembre")
 CARACTER = {"oficial": "Oficial (versión firme de XM)", "preliminar": "Preliminar (de referencia)"}
-NOMBRE_RETENIDO = "Autoridad ambiental urbana o área en litigio (retenido sin asignar)"
-CERO = Decimal("0.00")
+CERO = Decimal("0.00000")
 SIN_GENERACION = "Sin generación"   # = datos.liquidar_mes.SIN_GENERACION (este módulo no lo importa)
 
 
@@ -44,29 +45,39 @@ def caracter_del_mes(guardadas: list[dict]) -> str | None:
 
 
 def resumen_por_autoridad(guardadas: list[dict]) -> list[dict]:
-    """Una fila por autoridad: monto total y número de centrales. La parte
-    retenida (`SIN_ASIGNAR`) va al final."""
+    """Una fila por CAR o Parque: monto total y número de centrales. El área no
+    atribuible no es beneficiaria; se ve, con 0 % y $ 0, en el detalle."""
     acum: dict[str, dict] = {}
     for l in guardadas:
         for f in l["filas"]:
+            if f["autoridad_sigla"] == NO_ATRIBUIBLE:
+                continue
             a = acum.setdefault(f["autoridad_sigla"], {"autoridad": f["autoridad_sigla"], "monto": CERO, "centrales": 0})
             a["monto"] += Decimal(f["monto"])
             a["centrales"] += 1 if Fraction(f["razon"]) > 0 else 0
-    return sorted(acum.values(), key=lambda a: (a["autoridad"] == SIN_ASIGNAR, a["autoridad"].casefold()))
+    return sorted(acum.values(), key=lambda a: a["autoridad"].casefold())
 
 
 def totales(guardadas: list[dict]) -> dict[str, Decimal]:
     filas = [f for l in guardadas for f in l["filas"]]
     return {
         "bolsa": sum((Decimal(l["bolsa_car_pnn"]) for l in guardadas), CERO),
-        "a_transferir": sum((Decimal(f["monto"]) for f in filas if f["autoridad_sigla"] != SIN_ASIGNAR), CERO),
-        "retenido": sum((Decimal(f["monto"]) for f in filas if f["autoridad_sigla"] == SIN_ASIGNAR), CERO),
+        "a_transferir": sum((Decimal(f["monto"]) for f in filas if f["autoridad_sigla"] != NO_ATRIBUIBLE), CERO),
     }
 
 
+def _nota_fila(f: dict) -> str:
+    """Texto de la fila no atribuible; vacío en las demás."""
+    if f["autoridad_sigla"] != NO_ATRIBUIBLE:
+        return ""
+    tipo = f.get("tipo_area") or "por_aclarar"
+    return (f"{TEXTO_NO_ATRIBUIBLE}. Tipo: {TIPOS_AREA[tipo].lower()}."
+            + (f" {NOTA_LITIGIO}" if tipo == "litigio" else ""))
+
+
 def _nombre(sigla: str, autoridades: dict[str, dict]) -> str:
-    if sigla == SIN_ASIGNAR:
-        return NOMBRE_RETENIDO
+    if sigla == NO_ATRIBUIBLE:
+        return TEXTO_NO_ATRIBUIBLE
     a = autoridades.get(sigla) or {}
     nombre = a.get("nombre") or sigla
     # El maestro guarda los Parques solo con su nombre propio («Chingaza»).
@@ -92,7 +103,7 @@ def _dec(texto) -> Decimal | None:
 # XLSX
 # ---------------------------------------------------------------------------
 
-PESOS, KWH, HA, PCT = '#,##0.00', '#,##0.00', '#,##0.00000', '0.00000'
+PESOS, KWH, HA, PCT = '#,##0.00000', '#,##0.00', '#,##0.00000', '0.00000'
 _NEGRILLA = Font(bold=True)
 _RELLENO = PatternFill("solid", fgColor="DDEBE6")
 
@@ -138,11 +149,11 @@ def xlsx_mes(periodo: str, guardadas: list[dict], no_liquidadas: list, autoridad
 
     # 1. Resumen por autoridad
     filas = [[a["autoridad"], _nombre(a["autoridad"], autoridades),
-              "Retenido" if a["autoridad"] == SIN_ASIGNAR else (autoridades.get(a["autoridad"]) or {}).get("tipo", ""),
+              (autoridades.get(a["autoridad"]) or {}).get("tipo", ""),
               a["centrales"], a["monto"]] for a in resumen_por_autoridad(guardadas)]
     filas += [[], ["", "Total a transferir", "", "", t["a_transferir"]],
-              ["", "Retenido sin asignar", "", "", t["retenido"]],
-              ["", "Bolsa del 3 % (CAR y Parques)", "", "", t["bolsa"]]]
+              ["", "Bolsa del 3 % (CAR y Parques)", "", "", t["bolsa"]],
+              ["", "Diferencia por redondeo de la 5.ª cifra decimal (no se asigna)", "", "", t["a_transferir"] - t["bolsa"]]]
     _hoja(wb, "Por autoridad", ["Sigla", "Autoridad ambiental", "Tipo", "Centrales", "Monto ($)"], filas,
           {5: PESOS}, nota=titulo)
 
@@ -150,7 +161,7 @@ def xlsx_mes(periodo: str, guardadas: list[dict], no_liquidadas: list, autoridad
     filas = []
     for l in guardadas:
         ventas = Decimal(l["ventas_brutas"])
-        seis = centavos(ventas * parametros.porcentaje_tse_total)
+        seis = dinero(ventas * parametros.porcentaje_tse_total)
         for f in l["filas"]:
             razon = Fraction(f["razon"])
             filas.append([
@@ -158,18 +169,19 @@ def xlsx_mes(periodo: str, guardadas: list[dict], no_liquidadas: list, autoridad
                 l["version_xm"], Decimal(l["generacion_kwh"]), l["tvb_anio"], Decimal(l["tvb_pesos_kwh"]),
                 ventas, seis, Decimal(l["bolsa_car_pnn"]), l["formula"] if l["formula"] else "%",
                 f["autoridad_sigla"], _nombre(f["autoridad_sigla"], autoridades),
-                _dec(f["s1_ha"]), _dec(f["s2_ha"]), f"{razon.numerator}/{razon.denominator}",
-                Decimal(f["porcentaje_mostrado"]), Decimal(f["monto"]),
-                "sí" if f["ajuste_residuo"] else "", "sí" if f["autoridad_sigla"] == SIN_ASIGNAR else "",
-                dias_liquidados(l), SIN_GENERACION if sin_generacion(l) else "",
+                _dec(f["s1_ha"]), _dec(f["s2_ha"]), _dec(f.get("porcentaje_igac")),
+                Decimal(f["porcentaje_mostrado"]), Decimal(razon.numerator * 3) / Decimal(razon.denominator),
+                Decimal(f["monto"]), f"{razon.numerator}/{razon.denominator}",
+                dias_liquidados(l), " ".join(x for x in (_nota_fila(f), SIN_GENERACION if sin_generacion(l) else "") if x),
             ])
     _hoja(wb, "Detalle", [
         "Periodo", "Central XM", "Proyecto(s) IGAC", "Empresa", "Carácter", "Versión XM", "Generación (kWh)",
         "Año TVB", "TVB ($/kWh)", "Ventas brutas ($)", "TSE 6 % ($)", "Bolsa 3 % ($)", "Fórmula", "Sigla",
-        "Autoridad ambiental", "S1i (ha)", "S2i (ha)", "Razón exacta", "Participación en el 3 % (%)", "Monto ($)",
-        "Recibió el residuo de centavos", "Retenido sin asignar", "Días liquidados", "Observación",
-    ], filas, {7: KWH, 9: '0.00000', 10: PESOS, 11: PESOS, 12: PESOS, 16: HA, 17: HA, 19: PCT, 20: PESOS},
-          nota="monto = bolsa del 3 % × razón exacta. Los 5 decimales del porcentaje son solo de presentación. "
+        "Autoridad ambiental", "S1i (ha)", "S2i (ha)", "% con todas las áreas (IGAC)", "% aplicado (solo CAR y PNN)", "% de las ventas brutas",
+        "Monto ($)", "Relación exacta de hectáreas aplicada", "Días liquidados", "Observación",
+    ], filas, {7: KWH, 9: '0.00000', 10: PESOS, 11: PESOS, 12: PESOS, 16: HA, 17: HA, 18: PCT, 19: PCT,
+               20: '0.0000000', 21: PESOS},
+          nota="monto = bolsa del 3 % × relación exacta de hectáreas. Los % son de referencia. «% con todas las áreas» es informativo: no liquida. "
                "«Sin generación»: XM no reporta generación en los días liquidados; por eso el monto es 0.")
 
     # 3. Trazabilidad
@@ -204,8 +216,10 @@ def xlsx_mes(periodo: str, guardadas: list[dict], no_liquidadas: list, autoridad
         ["Umbral de sujeción (kW, por empresa)", parametros.capacidad_minima_kw, CITA_UMBRAL],
         ["Ventas brutas", "generación × TVB", CITA_VENTAS],
         ["Fórmula 1", "S1i / S1_T", CITA_FORMULA[1]],
-        ["Redondeo", "Razones exactas (fracciones); monto a centavos, mitad hacia arriba",
-         "El residuo de centavos va al beneficiario de mayor participación; nunca a la parte retenida."],
+        ["Redondeo", "Relación exacta de hectáreas (fracción); dinero con 5 decimales",
+         "No se asignan residuos a ninguna autoridad; cada entidad aproxima los pesos."],
+        ["Criterio aplicado", "Área no atribuible", CRITERIO_REGLA],
+        *[["Soporte del criterio", norma, texto] for norma, texto in CRITERIO_SOPORTES],
     ])
 
     salida = io.BytesIO()
@@ -218,7 +232,7 @@ def xlsx_mes(periodo: str, guardadas: list[dict], no_liquidadas: list, autoridad
 # ---------------------------------------------------------------------------
 
 def _pesos(v: Decimal) -> str:
-    return "$ " + texto_colombiano(v, 2)
+    return "$ " + texto_colombiano(v, 5)
 
 
 def pdf_resumen(periodo: str, guardadas: list[dict], no_liquidadas: list, autoridades: dict[str, dict],
@@ -285,23 +299,37 @@ def pdf_resumen(periodo: str, guardadas: list[dict], no_liquidadas: list, autori
     for aviso in avisos:
         partes.append(Paragraph(f"<b>Aviso.</b> {escape(aviso)}", normal))
     partes += [Spacer(1, 6), tabla([
-        [B("Bolsa del 3 %"), B("Total a transferir"), B("Retenido sin asignar")],
-        [P(_pesos(t["bolsa"])), P(_pesos(t["a_transferir"])), P(_pesos(t["retenido"]))],
-    ], [ancho / 3] * 3)]
+        [B("Bolsa del 3 %"), B("Total a transferir a CAR y Parques")],
+        [P(_pesos(t["bolsa"])), P(_pesos(t["a_transferir"]))],
+    ], [ancho / 2] * 2)]
 
     # Resumen por autoridad
     partes.append(Paragraph("Resumen por autoridad ambiental", h2))
     datos = [[B("Autoridad ambiental"), B("Centrales", der), B("Monto", der)]]
     for a in resumen_por_autoridad(guardadas):
-        if a["autoridad"] == SIN_ASIGNAR or a["centrales"] == 0:
-            continue  # lo retenido va aparte; las que figuran con N/A (0 %) no reciben nada
+        if a["centrales"] == 0:
+            continue  # las que figuran con N/A (0 %) no reciben nada
         datos.append([P(_nombre(a["autoridad"], autoridades)), P(a["centrales"], der), P(_pesos(a["monto"]), der)])
     datos.append([B("Total a transferir"), P(""), B(_pesos(t["a_transferir"]), der)])
     partes.append(tabla(datos, [ancho * 0.62, ancho * 0.13, ancho * 0.25], total=True))
-    if t["retenido"] > 0:
-        partes.append(Spacer(1, 4))
-        partes.append(P(f"Además, {_pesos(t['retenido'])} corresponden a «autoridad ambiental urbana o área en "
-                        f"litigio»: se calculan y quedan retenidos sin asignar; no se reparten entre las demás.", nota))
+
+    # Áreas que no participan: se listan con sus hectáreas, 0 % y $ 0
+    excluidas = [(l, f) for l in guardadas for f in l["filas"]
+                 if f["autoridad_sigla"] == NO_ATRIBUIBLE and (f["s1_ha"] or f["s2_ha"])]
+    if excluidas:
+        partes.append(Paragraph("Áreas que no participan en la distribución", h2))
+        datos = [[B("Proyecto"), B("S1 (ha)", der), B("S2 (ha)", der), B("% aplicado", der), B("Monto", der),
+                  B("Observación")]]
+        datos += [[P(" + ".join(l["proyectos"])), P(texto_colombiano(_dec(f["s1_ha"]), 5), der),
+                   P(texto_colombiano(_dec(f["s2_ha"]), 5), der),
+                   P(texto_colombiano(Decimal(f["porcentaje_mostrado"]), 5) + " %", der),
+                   P(_pesos(Decimal(f["monto"])), der), P(_nota_fila(f))] for l, f in excluidas]
+        partes.append(tabla(datos, [ancho * x for x in (0.17, 0.13, 0.13, 0.12, 0.10, 0.35)]))
+    if any(f["autoridad_sigla"] == NO_ATRIBUIBLE for l in guardadas for f in l["filas"]):
+        partes.append(Paragraph("Criterio aplicado", h2))
+        partes.append(P(CRITERIO_REGLA, nota))
+        for norma, texto in CRITERIO_SOPORTES:
+            partes.append(P(f"• {norma}: {texto}", nota))
 
     # Detalle por autoridad
     partes.append(Paragraph("Detalle por autoridad ambiental", h2))
@@ -347,8 +375,8 @@ def pdf_resumen(periodo: str, guardadas: list[dict], no_liquidadas: list, autori
         "bolsa = 3 % de las ventas brutas. " + CITA_BOLSA,
         f"monto de cada autoridad = bolsa × su participación según las hectáreas de la delimitación del IGAC "
         f"(Fórmulas 1 y 2 del Decreto 800 de 2026, α = {texto_colombiano(parametros.alpha, 4)}). Las participaciones "
-        f"se calculan como fracciones exactas; los 5 decimales son de presentación. Cada monto se redondea una vez a "
-        f"centavos y el residuo de centavos va al beneficiario de mayor participación.",
+        f"se calculan con la relación exacta de hectáreas; el % es de referencia. El dinero va con 5 decimales y no "
+        f"se asignan residuos: cada entidad aproxima.",
         CITA_UMBRAL,
         "TVB aplicada: " + "; ".join(f"{a}: {texto_colombiano(Decimal(v), 5)} $/kWh" for a, v in tvbs)
         + f". Versiones de XM: {', '.join(versiones) or '—'}. Parámetros: {parametros.version}.",

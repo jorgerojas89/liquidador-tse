@@ -16,7 +16,7 @@ def test_el_esquema_se_crea_con_las_versiones_de_xm(con):
     assert [c for c, v in versiones.items() if v["es_firme"]] == ["TXF"]
     assert sorted(versiones, key=lambda c: versiones[c]["orden"]) == ["TX1", "TX2", "TX3", "TX4", "TX5", "TXF"]
     assert con.execute("SELECT count(*) FROM autoridades WHERE tipo IN ('CAR', 'PNN')").fetchone()[0] == 49
-    assert con.execute("SELECT tipo FROM autoridades WHERE sigla = 'SIN_ASIGNAR'").fetchone()[0] == "SIN_ASIGNAR"
+    assert con.execute("SELECT tipo FROM autoridades WHERE sigla = 'NO_ATRIBUIBLE'").fetchone()[0] == "NO_ATRIBUIBLE"
 
 
 def test_se_puede_agregar_otra_version_de_xm(con):
@@ -31,8 +31,11 @@ def test_una_base_v3_se_migra_hasta_la_version_actual(tmp_path):
         c.execute("DROP TABLE capacidad_empresas")
         for col in ("dias_reportados", "dias_archivo", "dias_mes"):
             c.execute(f"ALTER TABLE generacion DROP COLUMN {col}")
-        for col in ("formato", "version_declarada"):
-            c.execute(f"ALTER TABLE cargas_xm DROP COLUMN {col}")
+        # Se recrea (está vacía) en vez de quitarle columnas: el SQLite 3.45 de Ubuntu
+        # 24.04 falla en DROP COLUMN cuando la definición trae comentarios.
+        c.execute("DROP TABLE cargas_xm")
+        c.execute("CREATE TABLE cargas_xm (id INTEGER PRIMARY KEY, archivo_nombre TEXT NOT NULL, "
+                  "archivo_sha256 TEXT NOT NULL, cargada_en TEXT NOT NULL, observaciones TEXT)")
         c.execute("DELETE FROM versiones_xm WHERE codigo IN ('TX3', 'TX4', 'TX5')")
         c.execute("PRAGMA user_version = 3")
     c.close()

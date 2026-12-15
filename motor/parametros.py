@@ -22,7 +22,7 @@ class ParametrosDecreto800:
     """Parámetros del Decreto 800 de 2026 (sustituye arts. 2.2.9.2.1.2 y
     2.2.9.2.1.5 del Decreto 1076 de 2015)."""
 
-    version: str = "decreto-800-2026-v1"
+    version: str = "decreto-800-2026-v3"  # v3 (2026-12-15): sin área no atribuible; fracciones exactas; dinero a 5 decimales
     vigente_desde: str = "2026-01-01"  # fecha de publicación real: pendiente (Bloque D, TAREAS-JORGE.md)
 
     # --- Art. 45 Ley 99/1993, modificado por art. 24 Ley 1930/2018 ---
@@ -92,9 +92,18 @@ class ParametrosDecreto800:
     # presentación. Así Σ razones = 1 exacto y no hay residuo de porcentaje.
     # Se aparta a sabiendas de la letra del parágrafo 2°, que redondea los
     # cálculos intermedios.
+    # Confirmado el 2026-12-15: el Decreto habla de 5 decimales, pero no
+    # prohíbe las fracciones. Las fórmulas se calculan con la relación exacta
+    # de hectáreas del IGAC y el % es solo de referencia.
     base_redondeo_reparto: str = "FRACCION_EXACTA"
-    ajuste_residuo: str = "MAYOR_BENEFICIARIO"  # residuo de CENTAVOS: se suma a quien tiene la mayor participación
-    s2_t_cero_con_paramo: str = "DEGRADA_FORMULA_1"  # si S2_T=0 pese a haber páramo, se usa Fórmula 1 y se alerta
+    # Dinero con 5 decimales y SIN ajustar residuos: la app no le suma ni le
+    # resta nada a nadie; cada entidad aproxima (Jorge, 2026-12-15; reemplaza
+    # «a centavos, el residuo al mayor beneficiario»).
+    decimales_dinero: int = 5
+    ajuste_residuo: str = "NINGUNO"
+    # Si S1_T o S2_T de las CAR y Parques es 0 y la fórmula lo necesita, no se
+    # reparte: se bloquea (Jorge, 2026-12-15; antes degradaba a la Fórmula 1).
+    total_cero: str = "BLOQUEA"
 
 
 PARAMETROS_VIGENTES = ParametrosDecreto800()

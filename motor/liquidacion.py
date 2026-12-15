@@ -5,8 +5,8 @@ Sin base de datos ni interfaz (CLAUDE.md, regla 10): recibe la generación, la
 TVB y la delimitación en memoria y devuelve la cadena completa.
 
     ventas_brutas = generación_kWh × TVB_$/kWh
-    bolsa_CAR_PNN = 3 % × ventas_brutas          (a centavos, una sola vez)
-    monto_i       = bolsa × razón_i               (razón exacta de la delimitación)
+    bolsa_CAR_PNN = 3 % × ventas_brutas          (pesos con 5 decimales)
+    monto_i       = bolsa × participación_i       (relación exacta de hectáreas, solo CAR y Parques)
 
 Diferencias con `liquidar_proyecto`, el orquestador heredado del SISTSE (se
 retiró de `motor/tse_calculator.py` el 2026-11-15; sus casos de prueba corren
@@ -17,9 +17,14 @@ ahora contra este motor):
     capacidad de toda la empresa, que no está en la delimitación). Aquí no se
     mira la capacidad de la central.
 
-Cada monto se calcula exacto (fracciones) y se cuantiza una vez a centavos con
-ROUND_HALF_UP; el residuo de centavos va al beneficiario de mayor
-participación, nunca a `SIN_ASIGNAR` (regla 5).
+Cada monto es la fracción exacta expresada en pesos con 5 decimales. No se
+ajusta ningún residuo: la app no le suma ni le resta nada a nadie y cada entidad
+aproxima (Jorge, 2026-12-15). La suma puede diferir de la bolsa en la última
+cifra; esa diferencia se informa (`diferencia`).
+
+La fila no atribuible a un sujeto activo se conserva con 0 % y $ 0: el 3 %
+completo se transfiere a las CAR y Parques y nada queda retenido (Jorge,
+2026-12-15).
 """
 from __future__ import annotations
 
@@ -28,11 +33,10 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 
 from motor import delimitacion as dm
-from motor.delimitacion import SIN_ASIGNAR
 from motor.parametros import PARAMETROS_VIGENTES, ParametrosDecreto800
-from motor.tse_calculator import TseCalculatorError, _ajustar_residuo, a_fraccion, centavos
+from motor.tse_calculator import TseCalculatorError, a_fraccion, dinero
 
-CERO = Decimal("0.00")
+CERO = Decimal("0.00000")
 
 CITA_VENTAS = ("Art. 2.2.9.2.1.2 del Decreto 1076 de 2015 (sust. Decreto 800 de 2026): ventas brutas = "
                "generación propia × tarifa de venta en bloque de la CREG.")
@@ -61,14 +65,16 @@ class FilaLiquidada:
     autoridad: str
     s1_ha: Decimal | None
     s2_ha: Decimal | None
-    razon: Fraction              # exacta; Σ = 1
-    porcentaje: Decimal          # presentación, 5 decimales
-    monto: Decimal               # pesos, a centavos
-    ajuste_residuo: bool = False
+    razon: Fraction              # relación exacta de hectáreas; Σ = 1
+    porcentaje: Decimal          # «% aplicado (solo CAR y PNN)», 5 decimales, de referencia
+    monto: Decimal               # pesos, 5 decimales
+    ajuste_residuo: bool = False  # en desuso: la app no asigna residuos (2026-12-15)
+    porcentaje_igac: Decimal | None = None   # «% con todas las áreas (IGAC)», informativo
+    tipo_area: str | None = None             # solo la fila no atribuible
 
     @property
-    def retenido(self) -> bool:
-        return self.autoridad == SIN_ASIGNAR
+    def participa(self) -> bool:
+        return self.autoridad != dm.NO_ATRIBUIBLE
 
 
 @dataclass(frozen=True)
@@ -76,8 +82,8 @@ class LiquidacionCentral:
     generacion_kwh: Decimal
     tvb_pesos_kwh: Decimal
     ventas_brutas: Decimal       # exacta, sin redondear
-    tse_total: Decimal           # 6 %, a centavos (solo informativo)
-    bolsa_car_pnn: Decimal       # 3 %, a centavos
+    tse_total: Decimal           # 6 %, 5 decimales (solo informativo)
+    bolsa_car_pnn: Decimal       # 3 %, 5 decimales
     formula: int | None          # 1, 2 o None (modo porcentaje)
     sin_paramo_con_s2: bool      # trae S2 = S1 sin páramo: la Fórmula 2 da lo mismo que la 1
     filas: tuple[FilaLiquidada, ...]
@@ -85,12 +91,15 @@ class LiquidacionCentral:
     alpha: Decimal
 
     @property
-    def retenido(self) -> Decimal:
-        return sum((f.monto for f in self.filas if f.retenido), CERO)
+    def a_transferir(self) -> Decimal:
+        """Lo que reciben las CAR y Parques: la bolsa completa (ver `diferencia`)."""
+        return sum((f.monto for f in self.filas if f.participa), CERO)
 
     @property
-    def a_transferir(self) -> Decimal:
-        return sum((f.monto for f in self.filas if not f.retenido), CERO)
+    def diferencia(self) -> Decimal:
+        """Suma de los montos menos la bolsa: solo redondeo de la 5.ª cifra
+        decimal de peso. Se informa; no se asigna a nadie."""
+        return self.a_transferir - self.bolsa_car_pnn
 
     def texto_formula(self) -> str:
         texto = CITA_FORMULA[self.formula]
@@ -98,6 +107,8 @@ class LiquidacionCentral:
             texto += f" α = {str(self.alpha).replace('.', ',')}."
             if self.sin_paramo_con_s2:
                 texto += " La delimitación no declara páramo y trae S2ᵢ = S1ᵢ: el resultado es el de la Fórmula 1."
+        if any(not f.participa for f in self.filas):
+            texto += " Los totales suman solo CAR y Parques (ver «Criterio aplicado»)."
         return texto
 
 
@@ -117,26 +128,30 @@ def liquidar_central(
 
     ventas = a_fraccion(generacion_kwh) * a_fraccion(tvb_pesos_kwh)
     bolsa_exacta = ventas * a_fraccion(parametros.porcentaje_car_pnn)
-    bolsa = centavos(bolsa_exacta)
+    bolsa = dinero(bolsa_exacta, parametros.decimales_dinero)
 
     filas = [{
         "autoridad_id": f.autoridad, "s1_ha": f.s1_ha, "s2_ha": f.s2_ha, "razon": r.razon,
-        "porcentaje": r.porcentaje, "monto": centavos(r.razon * bolsa_exacta), "ajuste_residuo_aplicado": False,
-    } for f, r in zip(delimitacion.filas, dm.razones(delimitacion, parametros))]
-    filas = _ajustar_residuo(filas, bolsa)
+        "porcentaje": r.porcentaje, "monto": dinero(r.razon * bolsa_exacta, parametros.decimales_dinero),
+        "porcentaje_igac": igac, "tipo_area": None if f.participa else (f.tipo_area or "por_aclarar"),
+    } for f, r, igac in zip(delimitacion.filas, dm.razones(delimitacion, parametros),
+                            dm.porcentajes_igac(delimitacion, parametros))]
+    if any(f["monto"] for f in filas if f["autoridad_id"] == dm.NO_ATRIBUIBLE):
+        raise TseCalculatorError("El área no atribuible no puede recibir monto.")
 
     return LiquidacionCentral(
         generacion_kwh=generacion_kwh,
         tvb_pesos_kwh=tvb_pesos_kwh,
         ventas_brutas=_decimal_exacto(ventas),
-        tse_total=centavos(ventas * a_fraccion(parametros.porcentaje_tse_total)),
+        tse_total=dinero(ventas * a_fraccion(parametros.porcentaje_tse_total), parametros.decimales_dinero),
         bolsa_car_pnn=bolsa,
         formula=dm.formula(delimitacion),
         sin_paramo_con_s2=bool(delimitacion.modo == "hectareas" and delimitacion.trae_s2
                                and delimitacion.paramo_declarado is False),
         filas=tuple(FilaLiquidada(
             autoridad=f["autoridad_id"], s1_ha=f["s1_ha"], s2_ha=f["s2_ha"], razon=f["razon"],
-            porcentaje=f["porcentaje"], monto=f["monto"], ajuste_residuo=f["ajuste_residuo_aplicado"],
+            porcentaje=f["porcentaje"], monto=f["monto"],
+            porcentaje_igac=f["porcentaje_igac"], tipo_area=f["tipo_area"],
         ) for f in filas),
         parametros_version=parametros.version,
         alpha=parametros.alpha,

@@ -6,13 +6,11 @@ versión de cada central, que es la que tiene trazabilidad en la base.
 """
 from __future__ import annotations
 
-import pandas as pd
 import streamlit as st
 
-from paginas.comun import autoridades_maestro, conexion, mes_largo, pesos, repo
+from paginas.comun import autoridades_maestro, conexion, criterio_aplicado, ir_a, mes_largo, pesos, repo, tabla
 from datos import exportar as ex
 from datos import liquidar_mes as lm
-from motor.delimitacion import SIN_ASIGNAR
 
 con = conexion()
 st.title("Exportar")
@@ -22,6 +20,7 @@ periodos = repo.periodos_liquidados(con)
 if not periodos:
     st.info("Aún no hay liquidaciones guardadas. Calcule y guarde el mes en la pantalla «Liquidación».",
             icon=":material/calculate:")
+    ir_a("Liquidación", "Ir a liquidar el mes")
     st.stop()
 
 periodo = st.selectbox("Periodo", periodos, format_func=lambda p: f"{mes_largo(p).capitalize()} ({p})",
@@ -36,11 +35,17 @@ avisos = lm.avisos_de_lo_guardado(con, mes, guardadas)
 caracter = ex.caracter_del_mes(guardadas)
 t = ex.totales(guardadas)
 
-a, b, c, d = st.columns(4)
+if viejas := lm.con_criterio_anterior(guardadas):
+    st.error(f"{', '.join(viejas)}: lo guardado es anterior al criterio vigente y no distribuye el 3 % completo. "
+             "Vuelva a guardar el mes en «Liquidación» para poder exportarlo: queda una versión nueva y la anterior "
+             "se conserva en la base.", title="Guardado con el criterio anterior", icon=":material/error:")
+    ir_a("Liquidación", "Volver a guardar en Liquidación")
+    st.stop()
+
+a, b, c = st.columns(3)
 a.metric("Centrales guardadas", len(guardadas))
 b.metric("Bolsa del 3 %", pesos(t["bolsa"]))
 c.metric("A transferir", pesos(t["a_transferir"]))
-d.metric("Retenido sin asignar", pesos(t["retenido"]))
 
 if caracter == "preliminar":
     st.warning("Al menos una central está liquidada con una versión de XM que no es la firme (TXF). "
@@ -53,6 +58,7 @@ if avisos:
     st.warning("\n".join(f"- {a}" for a in avisos) + "\n\nLos avisos también quedan dentro del XLSX y del PDF. "
                "Si quiere exportar lo actual, guarde primero en «Liquidación».",
                title="Lo guardado no coincide con el cálculo actual", icon=":material/warning:")
+    ir_a("Liquidación", "Guardar el cálculo actual en Liquidación")
 
 with st.container(border=True):
     st.markdown("**Archivos**")
@@ -75,21 +81,22 @@ with st.container(border=True):
                "liquidación guardada y parámetros con la cita normativa.")
 
 st.subheader("Resumen por autoridad")
-st.dataframe(pd.DataFrame([{
+st.dataframe(tabla([{
     "Sigla": r["autoridad"],
-    "Autoridad ambiental": ex.NOMBRE_RETENIDO if r["autoridad"] == SIN_ASIGNAR
-    else (autoridades.get(r["autoridad"]) or {}).get("nombre", r["autoridad"]),
-    "Centrales": r["centrales"], "Monto": pesos(r["monto"]),
-} for r in ex.resumen_por_autoridad(guardadas)]), hide_index=True, width="stretch", height="content",
+    "Autoridad ambiental": (autoridades.get(r["autoridad"]) or {}).get("nombre", r["autoridad"]),
+    "Centrales": r["centrales"], "Monto": r["monto"],
+} for r in ex.resumen_por_autoridad(guardadas)], dinero=("Monto",)), hide_index=True, width="stretch", height="content",
     alt="Monto guardado por autoridad ambiental")
 
+criterio_aplicado()
+
 st.subheader("Liquidaciones guardadas")
-st.dataframe(pd.DataFrame([{
+st.dataframe(tabla([{
     "Proyecto": " + ".join(l["proyectos"]), "Central XM": l["codigo_submercado"],
     "Días": ex.dias_liquidados(l),
     "Versión": l["version_numero"], "Carácter": l["caracter"].capitalize(), "Versión XM": l["version_xm"],
-    "Bolsa del 3 %": pesos(repo.a_decimal(l["bolsa_car_pnn"])),
+    "Bolsa del 3 %": repo.a_decimal(l["bolsa_car_pnn"]),
     "Observación": ex.SIN_GENERACION if ex.sin_generacion(l) else "",
     "Delimitación": "; ".join(d["radicado"] for d in l["delimitaciones"]),
     "Guardada el": l["creada_en"].replace("T", " "),
-} for l in guardadas]), hide_index=True, width="stretch", alt="Última versión guardada de cada central")
+} for l in guardadas], dinero=("Bolsa del 3 %",)), hide_index=True, width="stretch", height="content", alt="Última versión guardada de cada central")

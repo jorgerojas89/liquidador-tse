@@ -1,8 +1,10 @@
 """Pantalla 1 — Delimitaciones del IGAC.
 
-Lista por proyecto con estado; captura y corrección de borradores con el PDF
-al lado; tabla de porcentajes resultante; confirmación explícita contra el PDF
-(reglas 3 y 4).
+Dos momentos, en vistas separadas (2026-12-15): 1) elegir la delimitación en
+la lista (indicadores, filtro, búsqueda); 2) revisarla sola, con el PDF al lado,
+«Volver a la lista» y Anterior/Siguiente. La abierta va en la dirección (?id=).
+En el detalle: captura y corrección de borradores (pasos 1 a 4), o porcentajes
+primero si ya está confirmada; confirmación explícita contra el PDF (reglas 3 y 4).
 
 La validación y la confirmación trabajan sobre lo GUARDADO. Por eso la
 pantalla detecta los cambios sin guardar y no deja confirmar mientras existan.
@@ -12,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import math
 import sqlite3
+import unicodedata
 from datetime import date
 from decimal import Decimal
 from fractions import Fraction
@@ -19,9 +22,10 @@ from fractions import Fraction
 import pandas as pd
 import streamlit as st
 
-from paginas.comun import ESTADOS, RAIZ, conexion, repo
+from paginas.comun import ESTADOS, RAIZ, aviso_de_base, conexion, criterio_aplicado, repo
+from paginas.comun import tabla as tabla_numerica
 from motor import delimitacion as dm
-from motor.delimitacion import NA, SIN_ASIGNAR, numero_desde_texto, texto_colombiano
+from motor.delimitacion import NA, NO_ATRIBUIBLE, TIPOS_AREA, numero_desde_texto, texto_colombiano
 from motor.parametros import PARAMETROS_VIGENTES, VIGENCIA_DELIMITACIONES_POR_DEFECTO
 
 ALMACEN_PDF = RAIZ / "almacen" / "delimitaciones"
@@ -59,8 +63,9 @@ def _decimal(fr: Fraction) -> Decimal:
     return Decimal(fr.numerator) / Decimal(fr.denominator)
 
 
-def _pct(fr: Fraction) -> str:
-    return texto_colombiano(_decimal(fr * 100), 5) + " %"
+def _cien(fr: Fraction) -> Decimal:
+    """Razón exacta → porcentaje en Decimal, para mostrar (se redondea a 5 decimales al pintarlo)."""
+    return _decimal(fr * 100)
 
 
 def _celda(v):
@@ -74,12 +79,27 @@ def _lista(mensajes: list[str]) -> str:
     return "\n".join(f"- {m}" for m in mensajes)
 
 
-def _refrescar(abrir: int | None = None) -> None:
-    """Tras escribir en la base: la lista se vuelve a dibujar con su selección
-    y, si se pide, se abre otra delimitación."""
-    if abrir is not None:
-        st.session_state["delim_id"] = abrir
+def _abrir(did: int | None) -> None:
+    """Pasa al detalle de una delimitación, o a la lista con None. La abierta
+    va en la dirección (?id=…) para que recargar la página no la pierda."""
+    if did is None:
+        st.query_params.pop("id", None)
+    else:
+        st.query_params["id"] = str(did)
+    # La lista se vuelve a dibujar sin fila seleccionada: si no, al volver
+    # reabriría la última.
     st.session_state["lista_n"] = st.session_state.get("lista_n", 0) + 1
+
+
+def _refrescar(abrir: int | None = None) -> None:
+    """Tras escribir en la base: se redibuja y, si se pide, se abre otra delimitación."""
+    if abrir is not None:
+        _abrir(abrir)
+    st.session_state["lista_n"] = st.session_state.get("lista_n", 0) + 1
+
+
+def _sin_tildes(texto: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", texto) if not unicodedata.combining(c)).casefold()
 
 
 def _guardar_pdf(archivo) -> tuple[str, str, str]:
@@ -93,7 +113,7 @@ def _guardar_pdf(archivo) -> tuple[str, str, str]:
     return archivo.name, str(destino.relative_to(RAIZ)), sha
 
 
-def _tabla_porcentajes(mem: dm.Delimitacion, nombres: dict[str, str]) -> pd.DataFrame | None:
+def _tabla_porcentajes(mem: dm.Delimitacion, nombres: dict[str, str]):
     """Participación de cada autoridad en el 3 %, o None si aún no cuadra."""
     try:
         razones = dm.razones(mem)
@@ -101,18 +121,22 @@ def _tabla_porcentajes(mem: dm.Delimitacion, nombres: dict[str, str]) -> pd.Data
         return None
     if not razones:
         return None
-    s1_t = sum((f.s1_ha or 0 for f in mem.filas), Decimal(0))
-    s2_t = sum((f.s2_ha or 0 for f in mem.filas), Decimal(0))
+    s1_t = sum((f.s1_ha or 0 for f in mem.filas if f.participa), Decimal(0))
+    s2_t = sum((f.s2_ha or 0 for f in mem.filas if f.participa), Decimal(0))
     filas = []
-    for f, r in zip(mem.filas, razones):
+    for f, r, igac in zip(mem.filas, razones, dm.porcentajes_igac(mem)):
         fila = {"Autoridad": f.autoridad, "Nombre": nombres.get(f.autoridad, "¿?")}
         if mem.modo == "hectareas":
-            fila["S1ᵢ / S1_T"] = _pct(Fraction(f.s1_ha or 0) / Fraction(s1_t)) if s1_t else "—"
+            fila["S1ᵢ / S1_T"] = _cien(Fraction(f.s1_ha or 0) / Fraction(s1_t)) if s1_t and f.participa else None
             if mem.trae_s2:
-                fila["S2ᵢ / S2_T"] = _pct(Fraction(f.s2_ha or 0) / Fraction(s2_t)) if s2_t else "—"
-        fila["Participación en el 3 %"] = _pct(r.razon)
+                fila["S2ᵢ / S2_T"] = _cien(Fraction(f.s2_ha or 0) / Fraction(s2_t)) if s2_t and f.participa else None
+        fila["% con todas las áreas (IGAC)"] = igac
+        fila["% aplicado (solo CAR y PNN)"] = _cien(r.razon)
+        if any(not x.participa for x in mem.filas):
+            fila["Tipo de área"] = "" if f.participa else dm.nombre_tipo(f)
         filas.append(fila)
-    return pd.DataFrame(filas)
+    return tabla_numerica(filas, porcentajes=("S1ᵢ / S1_T", "S2ᵢ / S2_T", "% con todas las áreas (IGAC)",
+                                              "% aplicado (solo CAR y PNN)"))
 
 
 def _texto_formula(mem: dm.Delimitacion) -> str:
@@ -129,6 +153,7 @@ def _texto_formula(mem: dm.Delimitacion) -> str:
 # ---------------------------------------------------------------------------
 
 @st.dialog("Registrar una delimitación", width="medium", icon=":material/note_add:")
+@aviso_de_base()
 def _registrar() -> None:
     con = conexion()
     proyectos = [r["nombre"] for r in con.execute("SELECT nombre FROM proyectos ORDER BY nombre")]
@@ -182,6 +207,7 @@ def _registrar() -> None:
 
 
 @st.dialog("Confirmar delimitación", width="large", icon=":material/verified:")
+@aviso_de_base()
 def _confirmar(did: int) -> None:
     con = conexion()
     d = con.execute(
@@ -232,16 +258,11 @@ def _confirmar(did: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Resumen y lista
+# Dos momentos: 1) elegir la delimitación en la lista; 2) revisarla sola,
+# con su PDF al lado. Sin ?id= en la dirección se ve la lista; con él, el detalle.
 # ---------------------------------------------------------------------------
 
 con = conexion()
-st.title("Delimitaciones del IGAC")
-st.caption(
-    "Las cifras se digitan desde la delimitación y el PDF queda adjunto como respaldo. "
-    "Una delimitación solo liquida cuando está **vigente**, es decir, después de confirmarla contra el PDF."
-)
-
 delims = repo.listar_delimitaciones(con)
 autoridades = {r["sigla"]: r["nombre"] for r in con.execute("SELECT sigla, nombre FROM autoridades ORDER BY tipo, sigla")}
 validaciones = {d["id"]: repo.validar_delimitacion(con, d["id"]) for d in delims if d["estado"] == "borrador"}
@@ -263,76 +284,120 @@ def _pendiente(d) -> str:
     return " · ".join(partes) or "Lista para confirmar"
 
 
-borradores = [d for d in delims if d["estado"] == "borrador"]
-confirmadas = len(delims) - len(borradores)
+# El filtro y la búsqueda no se dibujan en el detalle; así no se pierden al volver.
+st.session_state.setdefault("filtro_estado", "Todas")
+for _clave in ("filtro_estado", "buscar_delim"):
+    if _clave in st.session_state:
+        st.session_state[_clave] = st.session_state[_clave]
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Confirmadas", f"{confirmadas} de {len(delims)}")
-c2.metric("Borradores", len(borradores))
-c3.metric("Sin fecha de vigencia", sum(not d["vigente_desde"] for d in borradores))
-c4.metric("Con cifras por corregir", sum(_otros_errores(d) > 0 for d in borradores))
-if delims:
-    st.progress(confirmadas / len(delims))
 
-izq, der = st.columns([3, 1], vertical_alignment="bottom")
-filtro = izq.segmented_control("Estado", ["Todas", "Borrador", "Vigente", "Reemplazada"], default="Todas",
-                               required=True, key="filtro_estado")
-if der.button("Registrar delimitación", icon=":material/note_add:", width="stretch"):
-    _registrar()
+def _visibles() -> list:
+    """Las delimitaciones que deja ver el filtro de estado y la búsqueda."""
+    filtro = st.session_state["filtro_estado"]
+    texto = _sin_tildes((st.session_state.get("buscar_delim") or "").strip())
+    return [d for d in delims
+            if (filtro == "Todas" or ESTADOS[d["estado"]] == filtro)
+            and (not texto or texto in _sin_tildes(
+                " ".join(str(d[k] or "") for k in ("proyecto", "radicado", "codigo_submercado"))))]
 
-visibles = [d for d in delims if filtro == "Todas" or ESTADOS[d["estado"]] == filtro]
-ids = [d["id"] for d in visibles]
-if st.session_state.get("delim_id") not in ids:
-    # Por defecto, lo que falta por hacer: el primer borrador a la vista.
-    st.session_state["delim_id"] = next(
-        (x["id"] for x in visibles if x["estado"] == "borrador"), ids[0] if ids else None)
-did = st.session_state["delim_id"]
 
-if not visibles:
-    st.info("No hay delimitaciones en ese estado." if delims else
-            "Aún no hay delimitaciones. Use «Registrar delimitación» para crear la primera.")
+try:
+    did = int(st.query_params.get("id", ""))
+except ValueError:
+    did = None
+d = next((x for x in delims if x["id"] == did), None)
+if d is None and "id" in st.query_params:
+    del st.query_params["id"]  # una delimitación que ya no existe: a la lista
+
+
+# ---------------------------------------------------------------------------
+# Momento 1 — Elegir la delimitación
+# ---------------------------------------------------------------------------
+
+if d is None:
+    st.title("Delimitaciones del IGAC")
+    st.caption(
+        "Elija una delimitación de la lista para revisarla con su PDF al lado. Las cifras se digitan desde "
+        "la delimitación y solo liquida cuando está **vigente**, es decir, después de confirmarla contra el PDF."
+    )
+
+    borradores = [x for x in delims if x["estado"] == "borrador"]
+    confirmadas = len(delims) - len(borradores)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Confirmadas", f"{confirmadas} de {len(delims)}")
+    c2.metric("Borradores", len(borradores))
+    c3.metric("Sin fecha de vigencia", sum(not x["vigente_desde"] for x in borradores))
+    c4.metric("Con cifras por corregir", sum(_otros_errores(x) > 0 for x in borradores))
+    if delims:
+        st.progress(confirmadas / len(delims))
+
+    a, b, c = st.columns([2, 2, 1], vertical_alignment="bottom")
+    a.segmented_control("Estado", ["Todas", "Borrador", "Vigente", "Reemplazada"], required=True,
+                        key="filtro_estado")
+    b.text_input("Buscar", key="buscar_delim", placeholder="Proyecto, radicado o central de XM",
+                 icon=":material/search:")
+    if c.button("Registrar delimitación", icon=":material/note_add:", width="stretch"):
+        _registrar()
+
+    visibles = _visibles()
+    if not visibles:
+        st.info("Ninguna delimitación cumple el filtro o la búsqueda." if delims else
+                "Aún no hay delimitaciones. Use «Registrar delimitación» para crear la primera.")
+        st.stop()
+
+    seleccion = st.dataframe(
+        pd.DataFrame([{
+            "Proyecto": x["proyecto"],
+            "Central XM": x["codigo_submercado"] or "— sin enlazar —",
+            "Radicado": x["radicado"],
+            "Fecha": _fecha(x["fecha_documento"]),
+            "Rige desde": _fecha(x["vigente_desde"]),
+            "Estado": ESTADOS[x["estado"]],
+            "Fórmula": dm.formula(dm.Delimitacion(modo=x["modo"], filas=(), trae_s2=bool(x["trae_s2"]))) or "%",
+            "Pendiente": _pendiente(x),
+        } for x in visibles]),
+        hide_index=True, height=35 * (len(visibles) + 1) + 3, placeholder="—",
+        column_config={
+            "Fecha": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Rige desde": st.column_config.DateColumn(format="DD/MM/YYYY"),
+        },
+        on_select="rerun", selection_mode="single-row",
+        key=f"lista_{st.session_state.get('lista_n', 0)}",
+        alt="Lista de delimitaciones; seleccione una fila para abrirla",
+    )
+    if seleccion.selection.rows:
+        _abrir(visibles[seleccion.selection.rows[0]]["id"])
+        st.rerun()
+    a, b = st.columns([3, 1], vertical_alignment="center")
+    a.caption("Haga clic en una fila para abrir la delimitación.")
+    pendientes = [x for x in visibles if x["estado"] == "borrador"]
+    if pendientes and b.button(f"Revisar el primer borrador ({len(pendientes)})", type="primary",
+                               icon=":material/arrow_forward:", width="stretch"):
+        _abrir(pendientes[0]["id"])
+        st.rerun()
     st.stop()
 
-seleccion = st.dataframe(
-    pd.DataFrame([{
-        "Proyecto": d["proyecto"],
-        "Central XM": d["codigo_submercado"] or "— sin enlazar —",
-        "Radicado": d["radicado"],
-        "Fecha": _fecha(d["fecha_documento"]),
-        "Rige desde": _fecha(d["vigente_desde"]),
-        "Estado": ESTADOS[d["estado"]],
-        "Fórmula": dm.formula(dm.Delimitacion(modo=d["modo"], filas=(), trae_s2=bool(d["trae_s2"]))) or "%",
-        "Pendiente": _pendiente(d),
-    } for d in visibles]),
-    hide_index=True, height=320, placeholder="—",
-    column_config={
-        "Fecha": st.column_config.DateColumn(format="DD/MM/YYYY"),
-        "Rige desde": st.column_config.DateColumn(format="DD/MM/YYYY"),
-    },
-    on_select="rerun", selection_mode="single-row",
-    selection_default={"selection": {"rows": [ids.index(did)]}},
-    key=f"lista_{filtro}_{st.session_state.get('lista_n', 0)}",
-    alt="Lista de delimitaciones; seleccione una fila para abrirla",
-)
-if seleccion.selection.rows and ids[seleccion.selection.rows[0]] != did:
-    did = st.session_state["delim_id"] = ids[seleccion.selection.rows[0]]
-st.caption("Seleccione una fila para abrir la delimitación.")
-
 
 # ---------------------------------------------------------------------------
-# Detalle de una delimitación
+# Momento 2 — Revisar la delimitación elegida
 # ---------------------------------------------------------------------------
 
-d = next(x for x in delims if x["id"] == did)
 es_borrador = d["estado"] == "borrador"
 hectareas = d["modo"] == "hectareas"
 mem = repo.delimitacion_en_memoria(con, did)
 
-st.divider()
-izq, der = st.columns([3, 1], vertical_alignment="center")
-izq.subheader(f"{d['proyecto']} — {d['radicado']}")
+# Anterior / Siguiente recorren la lista tal como se dejó filtrada; si la
+# abierta no está en ella (p. ej., acaba de confirmarse), recorren todas.
+recorrido = _visibles()
+if not any(x["id"] == did for x in recorrido):
+    recorrido = delims
+pos = next(i for i, x in enumerate(recorrido) if x["id"] == did)
+barra = st.container()  # se llena al final, cuando se sabe si hay cambios sin guardar
+
+st.title(d["proyecto"])
 insignias = [
     f":{COLOR_ESTADO[d['estado']]}-badge[{ESTADOS[d['estado']]}]",
+    f":gray-badge[Radicado {d['radicado']}]",
     f":gray-badge[Documento del {_fecha_txt(d['fecha_documento'])}]",
     f":gray-badge[Rige desde: {_fecha_txt(d['vigente_desde'])}]",
     f":gray-badge[{'Fórmula ' + str(dm.formula(mem)) if hectareas else 'Porcentajes digitados'}]",
@@ -341,29 +406,32 @@ if hectareas and d["paramo_declarado"] is not None:
     insignias.append(f":gray-badge[Páramo: {'sí' if d['paramo_declarado'] else 'no'}]")
 insignias.append(f":blue-badge[Central XM: {d['codigo_submercado']}]" if d["codigo_submercado"]
                  else ":red-badge[Sin central de XM]")
-izq.markdown(" ".join(insignias))
+st.markdown(" ".join(insignias))
 if d["codigo_submercado"]:
     vecinos = [p["nombre"] for p in repo.proyectos_de_central(con, d["codigo_submercado"])
                if p["id"] != d["proyecto_id"]]
     if vecinos:
-        izq.caption(f"Comparte la central {d['codigo_submercado']} con: {', '.join(vecinos)}. "
-                    "Se liquidan juntas, una sola vez.")
+        st.caption(f"Comparte la central {d['codigo_submercado']} con: {', '.join(vecinos)}. "
+                   "Se liquidan juntas, una sola vez.")
 if d["observaciones"]:
-    izq.caption(d["observaciones"])
+    st.caption(d["observaciones"])
 
-with der.popover("Cambiar central de XM", icon=":material/edit:", width="stretch"):
-    codigo = st.text_input("Código de submercado", value=d["codigo_submercado"] or "",
-                           key=f"xm_{d['proyecto_id']}")
-    if d["proyecto_notas"]:
-        st.caption(d["proyecto_notas"])
-    if st.button("Guardar central", key=f"xm_btn_{d['proyecto_id']}"):
-        try:
-            repo.enlazar_proyecto(con, d["proyecto_id"], codigo)
-            _refrescar()
-            st.toast("Central guardada.")
-            st.rerun()
-        except sqlite3.Error as e:
-            st.error(f"No se pudo guardar la central. Detalle técnico: {e}")
+
+def _bloque_central() -> None:
+    """Enlace del proyecto con su central de XM: se cambia poco, va plegado."""
+    with st.expander("Cambiar central de XM", icon=":material/edit:", expanded=not d["codigo_submercado"]):
+        codigo = st.text_input("Código de submercado", value=d["codigo_submercado"] or "",
+                               key=f"xm_{d['proyecto_id']}")
+        if d["proyecto_notas"]:
+            st.caption(d["proyecto_notas"])
+        if st.button("Guardar central", key=f"xm_btn_{d['proyecto_id']}"):
+            try:
+                repo.enlazar_proyecto(con, d["proyecto_id"], codigo)
+                _refrescar()
+                st.toast("Central guardada.")
+                st.rerun()
+            except sqlite3.Error as e:
+                st.error(f"No se pudo guardar la central. Detalle técnico: {e}")
 
 col_pdf, col_datos = st.columns(2, gap="medium")
 
@@ -397,6 +465,29 @@ else:
           "Porcentaje": _exacto(None if f["porcentaje"] is None else _decimal(Fraction(f["porcentaje"])))}
          for f in filas],
         columns=["Autoridad", "Porcentaje"], dtype="object")
+
+def _bloque_resultado(titulo: str):
+    """Validación de lo guardado y participación de cada autoridad en el 3 %."""
+    resultado = validaciones.get(did) or repo.validar_delimitacion(con, did)
+    with st.container(border=True):
+        st.markdown(f"##### {titulo}")
+        if resultado.errores:
+            n = len(resultado.errores)
+            st.error(_lista(resultado.errores), icon=":material/error:",
+                     title="1 cosa por corregir" if n == 1 else f"{n} cosas por corregir")
+        elif es_borrador:
+            st.success("Lo guardado cumple todas las validaciones.", icon=":material/check_circle:")
+        if resultado.avisos:
+            st.warning(_lista(resultado.avisos), icon=":material/info:", title="Para tener en cuenta")
+        pct = _tabla_porcentajes(mem, autoridades)
+        if pct is not None:
+            st.caption(_texto_formula(mem) + " Se liquida con la relación exacta de "
+                       "hectáreas; el % con 5 decimales es de referencia.")
+            st.dataframe(pct, hide_index=True, alt="Participación de cada autoridad en el 3 %")
+        if any(not f.participa for f in mem.filas):
+            criterio_aplicado()
+    return resultado
+
 
 sucio = False
 with col_datos:
@@ -451,7 +542,7 @@ with col_datos:
                     "Autoridad": st.column_config.SelectboxColumn(
                         options=list(autoridades), required=True, width="large",
                         format_func=lambda s: f"{s} — {autoridades.get(s, '¿?')}",
-                        help="SIN_ASIGNAR = «autoridad ambiental urbana o área en litigio»: su parte se retiene."),
+                        help="NO_ATRIBUIBLE = fila «autoridad ambiental urbana o área en litigio» del IGAC: no participa."),
                     **{c: st.column_config.TextColumn() for c in columnas_cifras},
                 },
                 alt="Cifras por autoridad, editables",
@@ -459,10 +550,11 @@ with col_datos:
 
             if hectareas:
                 filas_guardadas = [{"autoridad": f["autoridad_sigla"], "s1_ha": repo.a_decimal(f["s1_ha"]),
-                                    "s2_ha": repo.a_decimal(f["s2_ha"])} for f in filas]
+                                    "s2_ha": repo.a_decimal(f["s2_ha"]), "tipo_area": f["tipo_area"],
+                                    "alerta": f["alerta"]} for f in filas]
             else:
-                filas_guardadas = [{"autoridad": f["autoridad_sigla"], "porcentaje": repo.a_fraccion(f["porcentaje"])}
-                                   for f in filas]
+                filas_guardadas = [{"autoridad": f["autoridad_sigla"], "porcentaje": repo.a_fraccion(f["porcentaje"]),
+                                    "tipo_area": f["tipo_area"], "alerta": f["alerta"]} for f in filas]
             nuevas = []
             for r in editada.to_dict("records"):
                 sigla = _celda(r["Autoridad"])
@@ -474,6 +566,20 @@ with col_datos:
                 else:
                     p = _numero(r["Porcentaje"], f"{sigla}, porcentaje")
                     nuevas.append({"autoridad": sigla, "porcentaje": None if p is None else Fraction(p)})
+
+            # Fila no atribuible: su tipo solo explica por qué no participa; no cambia el cálculo.
+            previa = next((f for f in filas if f["autoridad_sigla"] == NO_ATRIBUIBLE), None)
+            tipo_area = alerta = None
+            if any(f["autoridad"] == NO_ATRIBUIBLE for f in nuevas):
+                a, b = st.columns([1, 2])
+                tipo_area = a.selectbox(
+                    "Tipo de área no atribuible", list(TIPOS_AREA), format_func=TIPOS_AREA.get, key=f"ta_{did}_{v}",
+                    index=list(TIPOS_AREA).index((previa["tipo_area"] if previa else None) or "por_aclarar"))
+                alerta = b.text_input("Alerta (opcional, solo informa)", key=f"al_{did}_{v}",
+                                      value=(previa["alerta"] if previa else None) or "").strip() or None
+            for f in nuevas:
+                es = f["autoridad"] == NO_ATRIBUIBLE
+                f.update(tipo_area=tipo_area if es else None, alerta=alerta if es else None)
 
             # Suma de lo digitado contra el total declarado, antes de guardar.
             def _cuadre(nombre: str, suma: Decimal, declarado: Decimal | None, unidad: str) -> str:
@@ -546,14 +652,14 @@ with col_datos:
                 _refrescar()
                 st.rerun()
     else:
+        _bloque_resultado("Porcentajes de la delimitación")
         with st.container(border=True):
             st.markdown("##### Cifras de la delimitación")
             st.dataframe(tabla, hide_index=True, alt="Cifras por autoridad")
             st.info("Las cifras de una delimitación confirmada no se editan. Si el IGAC emite otra, regístrela "
                     "como nueva: reemplaza a esta desde su fecha de vigencia y esta sigue rigiendo los meses anteriores.")
         if d["estado"] == "vigente":
-            with st.container(border=True):
-                st.markdown("##### Ajustar la fecha de vigencia")
+            with st.expander("Ajustar la fecha de vigencia", icon=":material/event:"):
                 st.caption("Solo cambia desde cuándo rige; las cifras no se tocan y el cambio queda registrado. "
                            "Si no es el día 1, ese mes se liquida solo desde ese día (incluido). Si esta delimitación "
                            "corrigió a otra, la corregida se mueve con ella.")
@@ -585,29 +691,9 @@ with col_datos:
                         f"{_fecha_txt(c['antes'])} → {_fecha_txt(c['despues'])} el {c['cambiado_en'][:10]}"
                         + (f" ({c['motivo']})" if c["motivo"] else "") for c in cambios))
 
-    # --- validación y porcentajes resultantes -------------------------------------
-    resultado = validaciones.get(did) or repo.validar_delimitacion(con, did)
-    with st.container(border=True):
-        st.markdown(f"##### {'3. ' if es_borrador else ''}Validación y porcentajes")
-        if resultado.errores:
-            n = len(resultado.errores)
-            st.error(_lista(resultado.errores), icon=":material/error:",
-                     title="1 cosa por corregir" if n == 1 else f"{n} cosas por corregir")
-        elif es_borrador:
-            st.success("Lo guardado cumple todas las validaciones.", icon=":material/check_circle:")
-        if resultado.avisos:
-            st.warning(_lista(resultado.avisos), icon=":material/info:", title="Para tener en cuenta")
-        pct = _tabla_porcentajes(mem, autoridades)
-        if pct is not None:
-            st.caption(_texto_formula(mem) + " Cálculo con fracciones exactas: la suma es 1 sin residuo. "
-                       "Los 5 decimales son solo de presentación.")
-            st.dataframe(pct, hide_index=True, alt="Participación de cada autoridad en el 3 %")
-            if any(f.autoridad == SIN_ASIGNAR for f in mem.filas):
-                st.caption("SIN_ASIGNAR: la parte de «autoridad ambiental urbana o área en litigio» se calcula "
-                           "y queda retenida; no se transfiere hasta que la ONVS defina el beneficiario.")
-
-    # --- confirmar ------------------------------------------------------------------
+    # --- validación, porcentajes y confirmación del borrador -----------------------
     if es_borrador:
+        resultado = _bloque_resultado("3. Validación y porcentajes")
         with st.container(border=True):
             st.markdown("##### 4. Confirmar")
             cotejo = st.checkbox("Cotejé cada cifra y la fecha de vigencia contra el PDF.", key=f"cot_{did}",
@@ -619,3 +705,26 @@ with col_datos:
                 st.caption("Guarde o descarte los cambios del paso 1 para poder confirmar.")
             elif not resultado.ok:
                 st.caption("Corrija lo marcado en rojo para poder confirmar. La aplicación no ajusta cifras sola.")
+
+    _bloque_central()
+
+# --- barra de navegación (arriba) ------------------------------------------------
+with barra:
+    bloqueo = "Guarde o descarte los cambios antes de salir de esta delimitación." if sucio else None
+    a, _, b, c, e = st.columns([2, 2, 1.2, 1, 1.2], vertical_alignment="center")
+    if a.button("Volver a la lista", icon=":material/arrow_back:", disabled=sucio, help=bloqueo,
+                key="volver"):
+        _abrir(None)
+        st.rerun()
+    anterior = recorrido[pos - 1]["id"] if pos > 0 else None
+    siguiente = recorrido[pos + 1]["id"] if pos + 1 < len(recorrido) else None
+    if b.button("Anterior", icon=":material/chevron_left:", disabled=sucio or anterior is None, help=bloqueo,
+                width="stretch", key="anterior"):
+        _abrir(anterior)
+        st.rerun()
+    filtrada = len(recorrido) < len(delims)
+    c.caption(f"{pos + 1} de {len(recorrido)}" + (" (lista filtrada)" if filtrada else ""))
+    if e.button("Siguiente", icon=":material/chevron_right:", icon_position="right",
+                disabled=sucio or siguiente is None, help=bloqueo, width="stretch", key="siguiente"):
+        _abrir(siguiente)
+        st.rerun()

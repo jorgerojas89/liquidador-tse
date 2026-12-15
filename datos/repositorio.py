@@ -37,13 +37,15 @@ from fractions import Fraction
 from pathlib import Path
 
 from motor import delimitacion as dm
-from motor.delimitacion import SIN_ASIGNAR
+from motor.delimitacion import NO_ATRIBUIBLE, TEXTO_NO_ATRIBUIBLE
+from datos.areas_no_atribuibles import clasificar
 
 RAIZ = Path(__file__).resolve().parents[1]
 # La variable de entorno LIQUIDADOR_BD permite usar otra ruta (p. ej., fuera de OneDrive).
 RUTA_BD = Path(os.environ.get("LIQUIDADOR_BD") or RAIZ / "almacen" / "liquidador.db")
 ESQUEMA = Path(__file__).with_name("esquema.sql")
-VERSION_ESQUEMA = 6
+VERSION_ESQUEMA = 7
+ESPERA_BASE_OCUPADA = 15   # segundos que se espera si otra pestaña está escribiendo
 
 # Catálogo inicial de versiones de liquidación de XM. El archivo de 2026 trae
 # TX1 a TX5 y TXF (v4). Se pueden agregar otras (p. ej. TXR) con
@@ -134,22 +136,27 @@ def abrir(ruta: str | Path = RUTA_BD) -> sqlite3.Connection:
     """Abre (y si hace falta crea) la base. `":memory:"` sirve para pruebas."""
     if str(ruta) != ":memory:":
         Path(ruta).parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(ruta))
+    con = sqlite3.connect(str(ruta), timeout=ESPERA_BASE_OCUPADA)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     version = con.execute("PRAGMA user_version").fetchone()[0]
+    if 2 <= version < VERSION_ESQUEMA:
+        _respaldar(con, ruta, version)
     if version == 2:
         _migrar_2_a_3(con)
         version = 3
-    if version in (3, 4, 5, 6):
+    if 3 <= version <= VERSION_ESQUEMA:
         _migrar_3_a_4(con)  # en una v4 completa no cambia nada
         version = max(version, 4)
-    if version in (4, 5, 6):
+    if 4 <= version <= VERSION_ESQUEMA:
         _migrar_4_a_5(con)  # en una v5 completa no cambia nada
         version = max(version, 5)
-    if version in (5, 6):
+    if 5 <= version <= VERSION_ESQUEMA:
         _migrar_5_a_6(con)  # en una v6 completa no cambia nada
-        version = 6
+        version = max(version, 6)
+    if version == 6:
+        _migrar_6_a_7(con)
+        version = 7
     if version not in (0, VERSION_ESQUEMA):
         raise ErrorRepositorio(
             f"La base {ruta} es de la versión {version} del esquema y esta aplicación usa la "
@@ -163,8 +170,8 @@ def abrir(ruta: str | Path = RUTA_BD) -> sqlite3.Connection:
                 VERSIONES_XM_INICIALES,
             )
             con.execute(
-                "INSERT INTO autoridades (sigla, tipo, nombre) VALUES (?, 'SIN_ASIGNAR', ?)",
-                (SIN_ASIGNAR, "Autoridad ambiental urbana o área en litigio (retenido sin asignar)"),
+                "INSERT INTO autoridades (sigla, tipo, nombre) VALUES (?, 'NO_ATRIBUIBLE', ?)",
+                (NO_ATRIBUIBLE, TEXTO_NO_ATRIBUIBLE),
             )
             con.execute(f"PRAGMA user_version = {VERSION_ESQUEMA}")
     return con
@@ -309,14 +316,70 @@ def _migrar_5_a_6(con) -> None:
     tiene = {r[1] for r in con.execute("PRAGMA table_info(liquidaciones)")}
     faltan = [(n, t) for n, t in COLUMNAS_V6 if n not in tiene]
     tablas = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if not faltan and set(TABLAS_V6) <= tablas and con.execute("PRAGMA user_version").fetchone()[0] == 6:
+    version = con.execute("PRAGMA user_version").fetchone()[0]
+    if not faltan and set(TABLAS_V6) <= tablas and version >= 6:
         return
     with con:
         for nombre, tipo in faltan:
             con.execute(f"ALTER TABLE liquidaciones ADD COLUMN {nombre} {tipo}")
         for sql in TABLAS_V6.values():
             con.execute(sql)
-        con.execute("PRAGMA user_version = 6")
+        if version < 6:
+            con.execute("PRAGMA user_version = 6")
+
+
+def _respaldar(con, ruta, version: int) -> None:
+    """Copia la base antes de migrarla, en su misma carpeta."""
+    if str(ruta) == ":memory:":
+        return
+    ruta = Path(ruta)
+    copia = ruta.with_name(f"{ruta.stem}-respaldo-v{version}-antes-v{VERSION_ESQUEMA}-{datetime.now():%Y-%m-%d-%H%M%S}.db")
+    destino = sqlite3.connect(str(copia))
+    try:
+        con.backup(destino)
+    finally:
+        destino.close()
+
+
+def _migrar_6_a_7(con) -> None:
+    """v7 (2026-12-15): el área «urbana o en litigio» deja de retenerse y no
+    participa en el reparto. Cambia su sigla (`SIN_ASIGNAR` → `NO_ATRIBUIBLE`)
+    y agrega su tipo y su alerta. NO toca hectáreas ni montos guardados: una
+    liquidación anterior se conserva como está y se señala para volver a
+    guardarla. El CHECK de `autoridades` obliga a reconstruir esa tabla."""
+    con.execute("PRAGMA foreign_keys = OFF")
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("""CREATE TABLE autoridades_v7 (
+            sigla   TEXT PRIMARY KEY,
+            tipo    TEXT NOT NULL CHECK (tipo IN ('CAR', 'PNN', 'NO_ATRIBUIBLE')),
+            nombre  TEXT NOT NULL)""")
+        con.execute("INSERT INTO autoridades_v7 SELECT sigla, tipo, nombre FROM autoridades "
+                    "WHERE tipo IN ('CAR', 'PNN')")
+        con.execute("INSERT INTO autoridades_v7 VALUES (?, 'NO_ATRIBUIBLE', ?)", (NO_ATRIBUIBLE, TEXTO_NO_ATRIBUIBLE))
+        con.execute("DROP TABLE autoridades")
+        con.execute("ALTER TABLE autoridades_v7 RENAME TO autoridades")
+        for tabla, columnas in (("delimitacion_filas", ("tipo_area", "alerta")),
+                                ("liquidacion_filas", ("porcentaje_igac", "tipo_area"))):
+            tiene = {r[1] for r in con.execute(f"PRAGMA table_info({tabla})")}
+            for c in columnas:
+                if c not in tiene:
+                    con.execute(f"ALTER TABLE {tabla} ADD COLUMN {c} TEXT")
+            con.execute(f"UPDATE {tabla} SET autoridad_sigla = ? WHERE autoridad_sigla = 'SIN_ASIGNAR'", (NO_ATRIBUIBLE,))
+        for f in con.execute("SELECT d.id, d.radicado FROM delimitaciones d JOIN delimitacion_filas f "
+                             "ON f.delimitacion_id = d.id WHERE f.autoridad_sigla = ?", (NO_ATRIBUIBLE,)).fetchall():
+            con.execute("UPDATE delimitacion_filas SET tipo_area = ?, alerta = ? WHERE delimitacion_id = ? "
+                        "AND autoridad_sigla = ?", (*clasificar(f["radicado"]), f["id"], NO_ATRIBUIBLE))
+        if con.execute("PRAGMA foreign_key_check").fetchall():
+            raise ErrorRepositorio("La migración a la versión 7 dejó referencias rotas: no se cambió nada.")
+        con.execute("PRAGMA user_version = 7")
+        con.execute("COMMIT")
+    except BaseException:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        con.execute("PRAGMA foreign_keys = ON")
 
 
 def agregar_version_xm(con, codigo: str, orden: int, es_firme: bool = False) -> None:
@@ -410,10 +473,12 @@ def crear_delimitacion(
 def _insertar_filas(con, delim_id: int, filas: Iterable[Mapping]) -> None:
     for f in filas:
         con.execute(
-            "INSERT INTO delimitacion_filas (delimitacion_id, autoridad_sigla, s1_ha, s2_ha, porcentaje) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO delimitacion_filas (delimitacion_id, autoridad_sigla, s1_ha, s2_ha, porcentaje, "
+            "tipo_area, alerta) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (delim_id, f["autoridad"], a_texto(f.get("s1_ha")),
-             a_texto(f.get("s2_ha")), a_texto(f.get("porcentaje"))),
+             a_texto(f.get("s2_ha")), a_texto(f.get("porcentaje")),
+             (f.get("tipo_area") or "por_aclarar") if f["autoridad"] == NO_ATRIBUIBLE else None,
+             (f.get("alerta") or None) if f["autoridad"] == NO_ATRIBUIBLE else None),
         )
 
 
@@ -470,6 +535,7 @@ def delimitacion_en_memoria(con, delimitacion_id: int) -> dm.Delimitacion:
             s1_ha=a_decimal(f["s1_ha"]),
             s2_ha=a_decimal(f["s2_ha"]),
             porcentaje=a_fraccion(f["porcentaje"]),
+            tipo_area=f["tipo_area"], alerta=f["alerta"],
         )
         for f in con.execute(
             "SELECT * FROM delimitacion_filas WHERE delimitacion_id = ? ORDER BY rowid", (delimitacion_id,)
@@ -520,7 +586,7 @@ def proyectos_de_central(con, codigo_submercado: str) -> list[sqlite3.Row]:
 
 
 def _reparto(con, delimitacion_id: int) -> dict[str, Fraction]:
-    """Razones exactas por autoridad, sin las de 0 %."""
+    """Participación aplicada por autoridad, sin las de 0 %."""
     return {x.autoridad_id: x.razon for x in dm.razones(delimitacion_en_memoria(con, delimitacion_id)) if x.razon}
 
 
@@ -1051,7 +1117,8 @@ def _preparar_liquidacion(con, cabecera: Mapping, filas: Iterable[Mapping],
         "valores": valores, "numero": numero, "reemplaza_a": None if previa is None else previa["id"],
         "respaldo": list(respaldo.values()),
         "filas": [(f["autoridad"], a_texto(f.get("s1_ha")), a_texto(f.get("s2_ha")), a_texto(f["razon"]),
-                   a_texto(f["porcentaje_mostrado"]), a_texto(f["monto"]), int(bool(f.get("ajuste_residuo", False))))
+                   a_texto(f["porcentaje_mostrado"]), a_texto(f["monto"]), int(bool(f.get("ajuste_residuo", False))),
+                   a_texto(f.get("porcentaje_igac")), f.get("tipo_area"))
                   for f in filas],
     }
 
@@ -1073,7 +1140,8 @@ def _insertar_liquidacion(con, plan: dict) -> int:
         )
     con.executemany(
         "INSERT INTO liquidacion_filas (liquidacion_id, autoridad_sigla, s1_ha, s2_ha, razon, "
-        "porcentaje_mostrado, monto, ajuste_residuo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "porcentaje_mostrado, monto, ajuste_residuo, porcentaje_igac, tipo_area) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(liq_id, *fila) for fila in plan["filas"]],
     )
     return liq_id

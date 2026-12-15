@@ -21,7 +21,7 @@ from datos import repositorio as repo
 from datos.cargue_xm import guardar_lectura
 from datos.parse_xm_generacion import leer_xm
 from motor import delimitacion as dm
-from motor.delimitacion import SIN_ASIGNAR, Delimitacion, FilaDelimitacion as F_
+from motor.delimitacion import NO_ATRIBUIBLE, Delimitacion, FilaDelimitacion as F_
 from motor.liquidacion import liquidar_central
 from motor.tse_calculator import TseCalculatorError
 from tests.test_cargue_xm import diario, mensual, mes_completo
@@ -41,17 +41,16 @@ def test_la_cadena_se_puede_seguir_a_mano():
     k = liquidar_central(D("1000000"), D("200"), _delim(F_("CVC", D("75")), F_("CRC", D("25"))))
     assert (k.ventas_brutas, k.bolsa_car_pnn, k.tse_total) == (D("200000000"), D("6000000.00"), D("12000000.00"))
     assert {f.autoridad: f.monto for f in k.filas} == {"CVC": D("4500000.00"), "CRC": D("1500000.00")}
-    assert k.formula == 1 and k.retenido == 0 and k.a_transferir == k.bolsa_car_pnn
+    assert k.formula == 1 and k.a_transferir == k.bolsa_car_pnn
 
 
-def test_los_montos_suman_la_bolsa_y_el_residuo_no_va_a_lo_retenido():
-    d = _delim(F_("CVC", D("1")), F_("CRC", D("1")), F_(SIN_ASIGNAR, D("1")))
-    k = liquidar_central(D("1000"), D("0.01"), d)       # bolsa = 0,30 → 0,10 c/u; con 0,31 sobraría 1 centavo
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn
-    k = liquidar_central(D("1000"), D("0.0105"), d)     # bolsa exacta 0,315 → 0,32; tercios 0,105 → 0,11
-    assert sum(f.monto for f in k.filas) == k.bolsa_car_pnn == D("0.32")
-    assert [f.autoridad for f in k.filas if f.ajuste_residuo] == ["CRC"]   # nunca SIN_ASIGNAR
-    assert k.retenido == D("0.11") and k.a_transferir == D("0.21")
+def test_los_montos_suman_la_bolsa_y_el_area_no_atribuible_no_recibe():
+    d = _delim(F_("CVC", D("1")), F_("CRC", D("1")), F_(NO_ATRIBUIBLE, D("1")))
+    k = liquidar_central(D("1000"), D("0.01"), d)       # bolsa = 0,30 → 0,15 a cada una
+    assert [f.monto for f in k.filas] == [D("0.15"), D("0.15"), D("0.00")]
+    k = liquidar_central(D("1"), D("0.0103"), d)        # bolsa 0,000309 → 0,00031; mitades 0,0001545 → 0,00015
+    assert [f.monto for f in k.filas] == [D("0.00015"), D("0.00015"), D("0.00000")]   # a nadie se le suma
+    assert k.bolsa_car_pnn == D("0.00031") and k.diferencia == D("-0.00001")
 
 
 def test_el_motor_rechaza_float_y_negativos():
@@ -314,7 +313,7 @@ def _guardado(con):
     _generacion_dic(con)
     # corrige la de la PCH (misma vigencia) con una que trae área en litigio
     _delimitar(con, "PCH de la Grande", "PCH1", [{"autoridad": "CVC", "s1_ha": D("3")},
-                                                 {"autoridad": SIN_ASIGNAR, "s1_ha": D("1")}], radicado="RAD-L")
+                                                 {"autoridad": NO_ATRIBUIBLE, "s1_ha": D("1")}], radicado="RAD-L")
     mes = lm.calcular_mes(con, PERIODO)
     lm.guardar_mes(con, mes)
     autoridades = {r["sigla"]: dict(r) for r in con.execute("SELECT * FROM autoridades")}
@@ -333,7 +332,13 @@ def test_el_xlsx_trae_la_cadena_completa_y_cuadra(escenario):
         assert round(f[col["Ventas brutas ($)"]] * 0.03, 2) == f[col["Bolsa 3 % ($)"]]
     t = ex.totales(guardadas)
     assert round(sum(f[col["Monto ($)"]] for f in filas), 2) == float(t["bolsa"])
-    assert t["bolsa"] == t["a_transferir"] + t["retenido"] and t["retenido"] > 0
+    assert t == {"bolsa": t["a_transferir"], "a_transferir": t["bolsa"]}       # nada queda retenido
+    na = next(f for f in filas if f[col["Sigla"]] == NO_ATRIBUIBLE)
+    assert (na[col["S1i (ha)"]], na[col["% con todas las áreas (IGAC)"]]) == (1, 25)   # el dato del IGAC se conserva
+    assert (na[col["% aplicado (solo CAR y PNN)"]], na[col["Monto ($)"]]) == (0, 0)
+    assert "no participa en la distribución" in na[col["Observación"]]
+    texto = " ".join(str(c) for ws in wb for f in ws.iter_rows(values_only=True) for c in f if c)
+    assert "etenido" not in texto and "13002025E2014184" in texto
     no = list(wb["No liquidados"].iter_rows(min_row=4, values_only=True))
     assert [(n[0], n[2]) for n in no] == [("PCH Chica", "Bajo el umbral del art. 45")]
     traza = list(wb["Trazabilidad"].iter_rows(min_row=2, values_only=True))
@@ -346,7 +351,7 @@ def test_el_pdf_se_genera_y_marca_lo_preliminar(escenario):
     assert pdf[:5] == b"%PDF-" and len(pdf) > 2000
     assert ex.nombre_mes(PERIODO) == "diciembre de 2026"
     resumen = ex.resumen_por_autoridad(guardadas)
-    assert resumen[-1]["autoridad"] == SIN_ASIGNAR      # lo retenido va al final
+    assert NO_ATRIBUIBLE not in {r["autoridad"] for r in resumen}   # no es beneficiaria
 
 
 def test_el_export_no_cuenta_una_central_como_liquidada_y_sin_liquidar(escenario):
@@ -600,7 +605,7 @@ def test_una_base_v5_se_migra_a_v6(tmp_path):
         c.execute("PRAGMA user_version = 5")
     c.close()
     c = repo.abrir(ruta)
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert c.execute("PRAGMA user_version").fetchone()[0] == repo.VERSION_ESQUEMA
     assert {"dia_desde", "dia_hasta"} <= {r[1] for r in c.execute("PRAGMA table_info(liquidaciones)")}
     c.execute("SELECT * FROM generacion_diaria").fetchall()
     c.execute("SELECT * FROM delimitacion_cambios").fetchall()

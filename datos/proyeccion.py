@@ -34,13 +34,13 @@ from datos import cargue_xm as cx
 from datos import repositorio as repo
 from datos.liquidar_mes import ordenar_nombres
 from motor import delimitacion as dm
-from motor.delimitacion import SIN_ASIGNAR, texto_colombiano
+from motor.delimitacion import CRITERIO_REGLA, texto_colombiano
 from motor.liquidacion import LiquidacionCentral, liquidar_central
 from motor.parametros import PARAMETROS_VIGENTES, ParametrosDecreto800
-from motor.tse_calculator import presentar
+from motor.tse_calculator import RequiereRevision, presentar
 from motor.proyeccion import ESCENARIOS, VENTANA, MesProyectado, SugerenciaTVB, proyectar_generacion, sugerir_tvb
 
-CERO = Decimal("0.00")
+CERO = Decimal("0.00000")
 MESES = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
 PROYECTADA = "proyectada"
 MOTIVOS = {
@@ -129,7 +129,7 @@ class Proyeccion:
 
     def por_autoridad_y_central(self) -> dict[str, list[AporteCentral]]:
         """sigla → aportes de cada central que le reparte (en el orden de las
-        centrales). `SIN_ASIGNAR` va al final."""
+        centrales). Solo CAR y Parques: el área no atribuible no recibe."""
         salida: dict[str, dict[int, AporteCentral]] = {}
         for c in self.proyectadas:
             for m in c.meses:
@@ -144,10 +144,10 @@ class Proyeccion:
                         if f.razon not in a.razones:
                             a.razones.append(f.razon)
         return {s: list(v.values())
-                for s, v in sorted(salida.items(), key=lambda kv: (kv[0] == SIN_ASIGNAR, kv[0].casefold()))}
+                for s, v in sorted(salida.items(), key=lambda kv: kv[0].casefold())}
 
     def por_autoridad(self) -> dict[str, dict[str, list[Decimal]]]:
-        """sigla → escenario → 12 montos mensuales. `SIN_ASIGNAR` va al final."""
+        """sigla → escenario → 12 montos mensuales."""
         return {s: {e: [sum((a.montos[e][i] for a in aportes), CERO) for i in range(12)] for e in ESCENARIOS}
                 for s, aportes in self.por_autoridad_y_central().items()}
 
@@ -210,10 +210,15 @@ def _reparto_del_mes(con, proyectos, periodo: str, cache: dict):
     clave = tuple(ids)
     if clave not in cache:
         memorias = [repo.delimitacion_en_memoria(con, i) for i in ids]
-        repartos = [{r.autoridad_id: r.razon for r in dm.razones(m) if r.razon} for m in memorias]
-        cache[clave] = None if any(r != repartos[0] for r in repartos[1:]) else memorias[0]
-    if cache[clave] is None:
-        return None, "Las delimitaciones de la central reparten distinto."
+        try:
+            repartos = [{r.autoridad_id: r.razon for r in dm.razones(m) if r.razon} for m in memorias]
+        except RequiereRevision as e:
+            cache[clave] = str(e)
+        else:
+            cache[clave] = ("Las delimitaciones de la central reparten distinto."
+                            if any(r != repartos[0] for r in repartos[1:]) else memorias[0])
+    if isinstance(cache[clave], str):
+        return None, cache[clave]
     return cache[clave], "; ".join(radicados)
 
 
@@ -285,7 +290,7 @@ def porcentaje(razon) -> str:
 
 
 _NEGRILLA, _RELLENO = Font(bold=True), PatternFill("solid", fgColor="FBE9C6")
-PESOS, KWH = '#,##0.00', '#,##0.00'
+PESOS, KWH = '#,##0.00000', '#,##0.00'
 AVISO = "PROYECCIÓN — ESTIMACIÓN. No es una liquidación ni un valor a transferir."
 
 
@@ -309,8 +314,6 @@ def _hoja(wb, titulo, encabezados, filas, formato=None, desde=1):
 
 def xlsx_proyeccion(p: Proyeccion, autoridades: dict[str, dict], sugerencia: SugerenciaTVB | None = None) -> bytes:
     def nombre(sigla):
-        if sigla == SIN_ASIGNAR:
-            return "Autoridad ambiental urbana o área en litigio (retenido sin asignar)"
         a = autoridades.get(sigla) or {}
         n = a.get("nombre") or sigla
         return f"Parque Nacional Natural {n}" if a.get("tipo") == "PNN" and "parque" not in n.lower() else n
@@ -341,6 +344,7 @@ def xlsx_proyeccion(p: Proyeccion, autoridades: dict[str, dict], sugerencia: Sug
         ["Rango anual", "Suma de los extremos de cada mes: es un rango amplio, no una probabilidad"],
         ["Años de XM cargados en la base", ", ".join(map(str, p.anios_con_generacion)) or "ninguno"],
         ["Reparto", "Delimitaciones vigentes del IGAC (Decreto 800 de 2026); sin delimitación vigente no se proyecta"],
+        ["Criterio aplicado", CRITERIO_REGLA],
         ["Bolsa", f"{p.parametros.porcentaje_car_pnn * 100} % de las ventas brutas (generación × TVB)"],
         ["Umbral", f"Empresas con más de {p.parametros.capacidad_minima_kw} kW (art. 45 Ley 99 de 1993)"],
         ["Versión de parámetros", p.parametros.version],
@@ -349,15 +353,14 @@ def xlsx_proyeccion(p: Proyeccion, autoridades: dict[str, dict], sugerencia: Sug
     _hoja(wb, "Supuestos", ["Supuesto", "Valor"], supuestos)
 
     filas = [[s, nombre(s), sum(e["bajo"], CERO), sum(e["medio"], CERO), sum(e["alto"], CERO)] for s, e in por.items()]
-    filas += [[], ["", "Total a transferir (sin lo retenido)", *(p.anual(e) for e in ESCENARIOS)],
-              ["", "Retenido sin asignar", *(p.anual(e, "retenido") for e in ESCENARIOS)],
+    filas += [[], ["", "Total a transferir", *(p.anual(e) for e in ESCENARIOS)],
               ["", "Bolsa del 3 %", *(p.anual(e, "bolsa_car_pnn") for e in ESCENARIOS)]]
     _hoja(wb, "Anual por autoridad", ["Sigla", "Autoridad ambiental", "Bajo ($)", "Medio ($)", "Alto ($)"],
           filas, PESOS, 3)
 
     for esc in ESCENARIOS:
         filas = [[s, nombre(s), *e[esc], sum(e[esc], CERO)] for s, e in por.items()]
-        filas += [[], ["", "Total a transferir (sin lo retenido)", *p.mensual(esc), p.anual(esc)]]
+        filas += [[], ["", "Total a transferir", *p.mensual(esc), p.anual(esc)]]
         _hoja(wb, f"Mensual {esc}", ["Sigla", "Autoridad ambiental", *(f"{m} {p.anio}" for m in MESES), "Total año"],
               filas, PESOS, 3)
 
@@ -384,6 +387,9 @@ def xlsx_proyeccion(p: Proyeccion, autoridades: dict[str, dict], sugerencia: Sug
         "Generación baja (kWh)", "Generación media (kWh)", "Generación alta (kWh)",
         "Bolsa 3 % baja ($)", "Bolsa 3 % media ($)", "Bolsa 3 % alta ($)", "Delimitación o motivo",
     ], filas, KWH, 6)
+    for fila in wb["Por central y mes"].iter_rows(min_row=4, min_col=9, max_col=11):
+        for c in fila:
+            c.number_format = PESOS
 
     _hoja(wb, "Sin proyección", ["Proyecto(s) IGAC", "Central XM", "Motivo", "Detalle"],
           [[c.nombre, c.codigo or "—", MOTIVOS[c.estado], c.detalle] for c in p.sin_proyeccion]
