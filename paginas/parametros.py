@@ -11,7 +11,7 @@ from datetime import date
 
 import streamlit as st
 
-from paginas.comun import conexion, criterio_aplicado, repo, tabla
+from paginas.comun import conexion, criterio_aplicado, ir_a, repo, tabla, ver_tabla
 from datos.parse_creg_tvb import parsear_tvb_consolidado_rtf
 from datos.rutas import dir_creg
 from motor.delimitacion import NumeroInvalido, numero_desde_texto, texto_colombiano
@@ -19,33 +19,41 @@ from motor.parametros import PARAMETROS_VIGENTES as P
 
 con = conexion()
 st.title("Parámetros")
+st.caption("La TVB de cada año se registra aquí; α, 6 % y 3 % solo se consultan.",
+           help="α, 6 %, 3 % y el umbral viven en un único archivo versionado (`motor/parametros.py`): cambiarlos "
+                "exige un acto administrativo y una versión nueva de la aplicación.")
 
 # ---------------------------------------------------------------------------
 # TVB
 # ---------------------------------------------------------------------------
 
 st.subheader("Tarifa de venta en bloque (TVB)")
-st.caption("La fija la CREG para cada año (Resolución CREG 010 de 2018) y rige del 1 de enero al 31 de diciembre. "
-           "La liquidación de un mes usa la TVB de su año; si falta, el mes no se liquida.")
+st.caption("Cada mes se liquida con la TVB de su año; si falta, el mes no se liquida.",
+           help="La fija la CREG para cada año (Resolución CREG 010 de 2018) y rige del 1 de enero al 31 de "
+                "diciembre. Nunca se usa la de otro año.")
 
 serie = repo.listar_tvb(con)
 liquidados = {r[0]: r[1] for r in con.execute(
     "SELECT tvb_anio, count(*) FROM liquidaciones GROUP BY tvb_anio")}
 
+sin_tvb = sorted({int(p[:4]) for p in repo.periodos_con_generacion(con)} - {t["anio"] for t in serie})
+if sin_tvb:
+    st.error(f"Hay generación de XM de {', '.join(map(str, sin_tvb))} y no hay TVB de "
+             f"{'esos años' if len(sin_tvb) > 1 else 'ese año'}: sus meses no se pueden liquidar. "
+             "Regístrela abajo.", title="Falta la TVB", icon=":material/block:")
+
 if serie:
-    st.dataframe(tabla([{
+    ver_tabla(tabla([{
         "Año": t["anio"], "TVB ($/kWh)": repo.a_decimal(t["pesos_kwh"]),
-        "Fuente": t["fuente"], "Liquidaciones que la usan": liquidados.get(t["anio"], 0),
-    } for t in serie], cifras=("TVB ($/kWh)",)), hide_index=True, width="stretch", height="content",
-        column_config={"Año": st.column_config.NumberColumn(format="%d")},
+        "Fuente": t["fuente"], "Liquidaciones guardadas": liquidados.get(t["anio"], 0),
+    } for t in serie], cifras=("TVB ($/kWh)",)),
+        column_config={"Año": st.column_config.NumberColumn(format="%d", width="small"),
+                       "Liquidaciones guardadas": st.column_config.NumberColumn(
+                           help="Liquidaciones guardadas que usaron esta TVB. Si la corrige, hay que volver a "
+                                "guardar esos meses.")},
         alt="Serie de la tarifa de venta en bloque por año")
 else:
     st.info("Aún no hay TVB registrada. Cargue la serie de la CREG o registre un año.", icon=":material/info:")
-
-sin_tvb = sorted({int(p[:4]) for p in repo.periodos_con_generacion(con)} - {t["anio"] for t in serie})
-if sin_tvb:
-    st.warning(f"Hay generación de XM cargada de {', '.join(map(str, sin_tvb))} y no hay TVB de ese año: "
-               "esos meses no se pueden liquidar.", title="Faltan años", icon=":material/warning:")
 
 izq, der = st.columns(2, gap="medium")
 
@@ -64,14 +72,16 @@ with izq.container(border=True):
         actuales = {t["anio"]: repo.a_decimal(t["pesos_kwh"]) for t in serie}
         nuevas = [t for t in tarifas if t.anio not in actuales]
         distintas = [t for t in tarifas if t.anio in actuales and actuales[t.anio] != t.tvb_pesos_kwh]
-        st.caption(f"`{rtf.name}` trae {len(tarifas)} años"
+        st.caption(f"{rtf.name}: {len(tarifas)} años"
                    + (f" ({tarifas[0].anio}–{tarifas[-1].anio})" if tarifas else "")
-                   + f": {len(nuevas)} sin registrar y {len(distintas)} con un valor distinto del registrado.")
+                   + f" · {len(nuevas)} sin registrar · {len(distintas)} con otro valor.",
+                   help=f"Archivo `insumos/creg-tarifas/{rtf.name}`. Solo registra los años que faltan: un año ya "
+                        "registrado no se pisa desde aquí.")
         if distintas:
-            st.caption("Con valor distinto (no se pisan desde aquí; corríjalos a mano si corresponde): "
-                       + ", ".join(f"{t.anio}: {texto_colombiano(t.tvb_pesos_kwh, 5)}" for t in distintas))
-        if st.button(f"Registrar {len(nuevas)} años", disabled=not nuevas, icon=":material/playlist_add:",
-                     key="tvb_serie"):
+            st.caption(":orange[:material/warning: Con otro valor en el archivo (corríjalos a mano si corresponde): "
+                       + ", ".join(f"{t.anio}: {texto_colombiano(t.tvb_pesos_kwh, 5)}" for t in distintas) + "]")
+        etiqueta = f"Registrar {len(nuevas)} año{'' if len(nuevas) == 1 else 's'}" if nuevas else "Nada que registrar"
+        if st.button(etiqueta, disabled=not nuevas, icon=":material/playlist_add:", key="tvb_serie"):
             for t in nuevas:
                 repo.guardar_tvb(con, t.anio, t.tvb_pesos_kwh, f"{t.fuente} · {t.resolucion}", t.hash_archivo_fuente)
             st.toast(f"{len(nuevas)} años registrados.")
@@ -85,7 +95,8 @@ with der.container(border=True):
                               step=1, format="%d")
         valor = b.text_input("TVB ($/kWh)", placeholder="192,23886",
                              help="Como la publica la CREG, con coma decimal.")
-        fuente = st.text_input("Fuente", placeholder="Resolución o archivo de la CREG / XM de donde sale el valor")
+        fuente = st.text_input("Fuente", placeholder="Resolución o archivo de la CREG / XM de donde sale el valor",
+                               help="Obligatoria: sin fuente no se registra.")
         respaldo = st.file_uploader("Archivo de respaldo (opcional)", type=["pdf", "xlsx", "xls", "rtf", "docx"])
         enviar = st.form_submit_button("Guardar TVB", type="primary", icon=":material/save:")
     if enviar:
@@ -115,14 +126,16 @@ with der.container(border=True):
 
 if aviso := st.session_state.pop("tvb_aviso", None):
     st.warning(aviso, title="Hay liquidaciones con la TVB anterior", icon=":material/warning:")
+    ir_a("Liquidación", "Volver a guardar en Liquidación")
 
 # ---------------------------------------------------------------------------
 # Parámetros del Decreto
 # ---------------------------------------------------------------------------
 
 st.subheader("Parámetros del Decreto 800 de 2026")
-st.caption(f"Versión `{P.version}`. Están en un único archivo versionado (`motor/parametros.py`) y no se editan "
-           "desde la aplicación: cambiarlos exige un acto administrativo y una versión nueva.")
+st.caption(f":material/lock: Versión {P.version} · no se editan desde la aplicación.",
+           help="Están en un único archivo versionado (`motor/parametros.py`): cambiarlos exige un acto "
+                "administrativo y una versión nueva.")
 st.table([
     {"Parámetro": "Transferencia total", "Valor": "6 % de las ventas brutas",
      "Norma": "Art. 45 de la Ley 99 de 1993, modificado por el art. 24 de la Ley 1930 de 2018"},

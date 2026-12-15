@@ -23,7 +23,7 @@ import pandas as pd
 import streamlit as st
 
 from paginas.comun import ESTADOS, RAIZ, aviso_de_base, conexion, criterio_aplicado, repo
-from paginas.comun import tabla as tabla_numerica
+from paginas.comun import tabla as tabla_numerica, ver_tabla
 from motor import delimitacion as dm
 from motor.delimitacion import NA, NO_ATRIBUIBLE, TIPOS_AREA, numero_desde_texto, texto_colombiano
 from motor.parametros import PARAMETROS_VIGENTES, VIGENCIA_DELIMITACIONES_POR_DEFECTO
@@ -31,6 +31,13 @@ from motor.parametros import PARAMETROS_VIGENTES, VIGENCIA_DELIMITACIONES_POR_DE
 ALMACEN_PDF = RAIZ / "almacen" / "delimitaciones"
 PROYECTO_NUEVO = "Proyecto nuevo…"
 COLOR_ESTADO = {"borrador": "orange", "vigente": "green", "reemplazada": "gray"}
+ICONO_ESTADO = {"borrador": ":material/edit_note:", "vigente": ":material/verified:",
+                "reemplazada": ":material/history:"}
+# Estado de cada paso del borrador: color, ícono y texto (el color nunca va solo).
+PASO = {"listo": ("green", ":material/check_circle:", "Listo"),
+        "pendiente": ("gray", ":material/radio_button_unchecked:", "Pendiente"),
+        "editando": ("orange", ":material/edit_note:", "Cambios sin guardar"),
+        "corregir": ("red", ":material/error:", "Por corregir")}
 MODOS = {"hectareas": "Hectáreas S1/S2", "porcentaje": "Porcentajes"}
 
 
@@ -125,18 +132,27 @@ def _tabla_porcentajes(mem: dm.Delimitacion, nombres: dict[str, str]):
     s2_t = sum((f.s2_ha or 0 for f in mem.filas if f.participa), Decimal(0))
     filas = []
     for f, r, igac in zip(mem.filas, razones, dm.porcentajes_igac(mem)):
-        fila = {"Autoridad": f.autoridad, "Nombre": nombres.get(f.autoridad, "¿?")}
+        fila = {"Autoridad": f.autoridad}   # el nombre va al final: si algo se corta, que no sea una cifra
         if mem.modo == "hectareas":
             fila["S1ᵢ / S1_T"] = _cien(Fraction(f.s1_ha or 0) / Fraction(s1_t)) if s1_t and f.participa else None
             if mem.trae_s2:
                 fila["S2ᵢ / S2_T"] = _cien(Fraction(f.s2_ha or 0) / Fraction(s2_t)) if s2_t and f.participa else None
-        fila["% con todas las áreas (IGAC)"] = igac
-        fila["% aplicado (solo CAR y PNN)"] = _cien(r.razon)
+        fila["% IGAC"] = igac
+        fila["% aplicado"] = _cien(r.razon)
         if any(not x.participa for x in mem.filas):
             fila["Tipo de área"] = "" if f.participa else dm.nombre_tipo(f)
+        fila["Nombre"] = nombres.get(f.autoridad, "¿?")
         filas.append(fila)
-    return tabla_numerica(filas, porcentajes=("S1ᵢ / S1_T", "S2ᵢ / S2_T", "% con todas las áreas (IGAC)",
-                                              "% aplicado (solo CAR y PNN)"))
+    return tabla_numerica(filas, porcentajes=("S1ᵢ / S1_T", "S2ᵢ / S2_T", "% IGAC", "% aplicado"))
+
+
+# Encabezados cortos de la tabla de porcentajes; la explicación va en la ayuda.
+COLUMNAS_PCT = {
+    "Nombre": st.column_config.TextColumn(width="medium"),
+    "% IGAC": st.column_config.Column(help="% con todas las áreas del IGAC, incluida la no atribuible. Informativo."),
+    "% aplicado": st.column_config.Column(help="Participación de la autoridad en el 3 % (solo CAR y Parques). "
+                                                "De referencia: se liquida con la relación exacta de hectáreas."),
+}
 
 
 def _texto_formula(mem: dm.Delimitacion) -> str:
@@ -147,6 +163,53 @@ def _texto_formula(mem: dm.Delimitacion) -> str:
         None: "Porcentajes digitados tal como vienen en la delimitación.",
     }[dm.formula(mem)]
 
+
+
+def _titulo_paso(n: int, nombre: str, estado: str) -> str:
+    color, icono, texto = PASO[estado]
+    return f"##### Paso {n} · {nombre} :{color}-badge[{icono} {texto}]"
+
+
+def _errores_de_cifras(resultado, hay_vigencia: bool) -> int:
+    """Errores de validación sin contar la vigencia que falta (esa es el paso 2)."""
+    return len(resultado.errores) - (0 if hay_vigencia else 1)
+
+
+def _estado_validacion(sucio: bool, hay_vigencia: bool, resultado) -> str:
+    if sucio:
+        return "editando"
+    if resultado.ok:
+        return "listo"
+    return "corregir" if _errores_de_cifras(resultado, hay_vigencia) > 0 else "pendiente"
+
+
+def _avance(sucio: bool, hay_filas: bool, hay_vigencia: bool, resultado) -> None:
+    """Línea de avance del borrador: en qué paso va y qué falta."""
+    n_err = _errores_de_cifras(resultado, hay_vigencia)
+    estados = [
+        "editando" if sucio else "listo" if hay_filas else "pendiente",
+        "listo" if hay_vigencia else "pendiente",
+        _estado_validacion(sucio, hay_vigencia, resultado),
+        "pendiente",
+    ]
+    nombres = ["Cifras", "Vigencia", "Validación", "Confirmar"]
+    partes = []
+    for i, (nombre, estado) in enumerate(zip(nombres, estados), start=1):
+        color, icono, _ = PASO[estado]
+        partes.append(f":{color}-badge[{icono} {i} · {nombre}]")
+    if sucio:
+        falta = "Guarde o descarte los cambios del paso 1."
+    elif not hay_filas:
+        falta = "Digite las cifras del PDF y guarde el borrador (paso 1)."
+    elif not hay_vigencia:
+        falta = "Escriba desde cuándo rige (paso 2)."
+    elif n_err > 0:
+        falta = f"Corrija {n_err} {'punto' if n_err == 1 else 'puntos'} de la validación (paso 3)."
+    else:
+        falta = "Coteje contra el PDF y confirme (paso 4)."
+    with st.container(border=True):
+        st.markdown(" :material/arrow_forward: ".join(partes))
+        st.markdown(f":material/flag: **Qué falta:** {falta}")
 
 # ---------------------------------------------------------------------------
 # Diálogos
@@ -230,7 +293,7 @@ def _confirmar(did: int) -> None:
     pct = _tabla_porcentajes(mem, nombres)
     if pct is not None:
         st.caption(_texto_formula(mem))
-        st.dataframe(pct, hide_index=True, alt="Participación de cada autoridad en el 3 %")
+        ver_tabla(pct, column_config=COLUMNAS_PCT, alt="Participación de cada autoridad en el 3 %")
     st.warning(
         "Una delimitación confirmada no se edita ni se borra. Si hay un error, habrá que registrar otra "
         "que la reemplace desde su fecha de vigencia.",
@@ -316,10 +379,9 @@ if d is None and "id" in st.query_params:
 
 if d is None:
     st.title("Delimitaciones del IGAC")
-    st.caption(
-        "Elija una delimitación de la lista para revisarla con su PDF al lado. Las cifras se digitan desde "
-        "la delimitación y solo liquida cuando está **vigente**, es decir, después de confirmarla contra el PDF."
-    )
+    st.caption("Elija una para revisarla con su PDF al lado. Solo liquida cuando está **vigente**.",
+               help="Las cifras se digitan desde la delimitación del IGAC y quedan en borrador hasta confirmarlas "
+                    "contra el PDF. Una nueva reemplaza la anterior desde su fecha de vigencia; nunca se borra.")
 
     borradores = [x for x in delims if x["estado"] == "borrador"]
     confirmadas = len(delims) - len(borradores)
@@ -385,6 +447,7 @@ if d is None:
 es_borrador = d["estado"] == "borrador"
 hectareas = d["modo"] == "hectareas"
 mem = repo.delimitacion_en_memoria(con, did)
+resultado_guardado = validaciones.get(did) or repo.validar_delimitacion(con, did)
 
 # Anterior / Siguiente recorren la lista tal como se dejó filtrada; si la
 # abierta no está en ella (p. ej., acaba de confirmarse), recorren todas.
@@ -396,25 +459,24 @@ barra = st.container()  # se llena al final, cuando se sabe si hay cambios sin g
 
 st.title(d["proyecto"])
 insignias = [
-    f":{COLOR_ESTADO[d['estado']]}-badge[{ESTADOS[d['estado']]}]",
-    f":gray-badge[Radicado {d['radicado']}]",
-    f":gray-badge[Documento del {_fecha_txt(d['fecha_documento'])}]",
-    f":gray-badge[Rige desde: {_fecha_txt(d['vigente_desde'])}]",
-    f":gray-badge[{'Fórmula ' + str(dm.formula(mem)) if hectareas else 'Porcentajes digitados'}]",
+    f":{COLOR_ESTADO[d['estado']]}-badge[{ICONO_ESTADO[d['estado']]} {ESTADOS[d['estado']]}]",
+    f":gray-badge[:material/event: Rige desde {_fecha_txt(d['vigente_desde'])}]" if d["vigente_desde"]
+    else ":red-badge[:material/event_busy: Sin fecha de vigencia]",
+    f":blue-badge[:material/electric_bolt: Central XM {d['codigo_submercado']}]" if d["codigo_submercado"]
+    else ":red-badge[:material/link_off: Sin central de XM]",
 ]
-if hectareas and d["paramo_declarado"] is not None:
-    insignias.append(f":gray-badge[Páramo: {'sí' if d['paramo_declarado'] else 'no'}]")
-insignias.append(f":blue-badge[Central XM: {d['codigo_submercado']}]" if d["codigo_submercado"]
-                 else ":red-badge[Sin central de XM]")
 st.markdown(" ".join(insignias))
+datos = [f"Radicado {d['radicado']}", f"documento del {_fecha_txt(d['fecha_documento'])}",
+         f"Fórmula {dm.formula(mem)}" if hectareas else "porcentajes digitados"]
+if hectareas and d["paramo_declarado"] is not None:
+    datos.append(f"páramo: {'sí' if d['paramo_declarado'] else 'no'}")
 if d["codigo_submercado"]:
     vecinos = [p["nombre"] for p in repo.proyectos_de_central(con, d["codigo_submercado"])
                if p["id"] != d["proyecto_id"]]
     if vecinos:
-        st.caption(f"Comparte la central {d['codigo_submercado']} con: {', '.join(vecinos)}. "
-                   "Se liquidan juntas, una sola vez.")
-if d["observaciones"]:
-    st.caption(d["observaciones"])
+        datos.append(f"comparte la central con {', '.join(vecinos)} (se liquidan juntas, una vez)")
+st.caption(" · ".join(datos) + (f". {d['observaciones']}" if d["observaciones"] else "."))
+pasos = st.container()  # el avance del borrador: se llena al final, cuando se sabe qué falta
 
 
 def _bloque_central() -> None:
@@ -470,7 +532,7 @@ def _bloque_resultado(titulo: str):
     """Validación de lo guardado y participación de cada autoridad en el 3 %."""
     resultado = validaciones.get(did) or repo.validar_delimitacion(con, did)
     with st.container(border=True):
-        st.markdown(f"##### {titulo}")
+        st.markdown(titulo if titulo.startswith("#") else f"##### {titulo}")
         if resultado.errores:
             n = len(resultado.errores)
             st.error(_lista(resultado.errores), icon=":material/error:",
@@ -483,7 +545,7 @@ def _bloque_resultado(titulo: str):
         if pct is not None:
             st.caption(_texto_formula(mem) + " Se liquida con la relación exacta de "
                        "hectáreas; el % con 5 decimales es de referencia.")
-            st.dataframe(pct, hide_index=True, alt="Participación de cada autoridad en el 3 %")
+            ver_tabla(pct, column_config=COLUMNAS_PCT, alt="Participación de cada autoridad en el 3 %")
         if any(not f.participa for f in mem.filas):
             criterio_aplicado()
     return resultado
@@ -494,9 +556,8 @@ with col_datos:
     if es_borrador:
         v = st.session_state.get("form_n", 0)  # cambia al guardar o descartar: reinicia los campos
         with st.container(border=True):
-            st.markdown("##### 1. Cifras de la delimitación")
-            st.caption("Escriba las cifras como vienen en el PDF («86.537,28373»). «N/A» o vacío = el IGAC "
-                       "declara que no hay área; un cero digitado no se acepta.")
+            titulo_1 = st.empty()   # su estado se sabe después de leer lo digitado
+            st.caption("Como vienen en el PDF («86.537,28373»). «N/A» o vacío = sin área; un cero no se acepta.")
             a, b = st.columns(2)
             radicado = a.text_input("Radicado", value=d["radicado"], key=f"rad_{did}_{v}").strip()
             fecha_doc = b.date_input("Fecha del documento", value=_fecha(d["fecha_documento"]),
@@ -540,7 +601,7 @@ with col_datos:
                 tabla, num_rows="dynamic", hide_index=True, key=f"ed_{did}_{v}",
                 column_config={
                     "Autoridad": st.column_config.SelectboxColumn(
-                        options=list(autoridades), required=True, width="large",
+                        options=list(autoridades), required=True, width="medium",
                         format_func=lambda s: f"{s} — {autoridades.get(s, '¿?')}",
                         help="NO_ATRIBUIBLE = fila «autoridad ambiental urbana o área en litigio» del IGAC: no participa."),
                     **{c: st.column_config.TextColumn() for c in columnas_cifras},
@@ -616,6 +677,8 @@ with col_datos:
                 st.error(_lista(lectura), title="No se puede guardar todavía", icon=":material/error:")
 
             sucio = bool(lectura) or actual != guardado or nuevas != filas_guardadas
+            titulo_1.markdown(_titulo_paso(1, "Cifras de la delimitación",
+                                           "editando" if sucio else "listo" if filas else "pendiente"))
             a, b = st.columns(2)
             if a.button("Guardar borrador", type="primary", disabled=not sucio or bool(lectura),
                         icon=":material/save:", width="stretch", key=f"guardar_{did}"):
@@ -636,16 +699,16 @@ with col_datos:
                 st.session_state["form_n"] = v + 1
                 st.rerun()
             if sucio:
-                st.warning("La validación y los porcentajes de abajo corresponden a lo último que se guardó, "
-                           "no a lo que está en pantalla. Guarde o descarte para poder confirmar.",
+                st.warning("La validación de abajo es de lo último que se guardó. Guarde o descarte para seguir.",
                            title="Hay cambios sin guardar", icon=":material/edit_note:")
 
         with st.container(border=True):
-            st.markdown("##### 2. Fecha de vigencia")
+            st.markdown(_titulo_paso(2, "Fecha de vigencia", "listo" if d["vigente_desde"] else "pendiente"))
             vig = st.date_input("Rige desde", value=_fecha(d["vigente_desde"]), format="DD/MM/YYYY",
-                                key=f"vig_{did}")
-            st.caption("El PDF no trae esta fecha: se digita aquí y se guarda al elegirla. Por defecto es el "
-                       "25/11/2026. Si no es el día 1, ese mes se liquida solo desde ese día (incluido).")
+                                key=f"vig_{did}",
+                                help="El PDF no trae esta fecha: se digita aquí y se guarda al elegirla. Por "
+                                     "defecto, el 25/11/2026. Si no es el día 1, ese mes se liquida solo desde ese "
+                                     "día (incluido).")
             nueva_vig = vig.isoformat() if vig else None
             if nueva_vig != d["vigente_desde"]:
                 repo.actualizar_borrador(con, did, vigente_desde=nueva_vig)
@@ -656,13 +719,14 @@ with col_datos:
         with st.container(border=True):
             st.markdown("##### Cifras de la delimitación")
             st.dataframe(tabla, hide_index=True, alt="Cifras por autoridad")
-            st.info("Las cifras de una delimitación confirmada no se editan. Si el IGAC emite otra, regístrela "
-                    "como nueva: reemplaza a esta desde su fecha de vigencia y esta sigue rigiendo los meses anteriores.")
+            st.caption(":material/lock: Confirmada: las cifras no se editan.",
+                       help="Si el IGAC emite otra, regístrela como nueva: reemplaza a esta desde su fecha de "
+                            "vigencia, y esta sigue rigiendo los meses anteriores.")
         if d["estado"] == "vigente":
             with st.expander("Ajustar la fecha de vigencia", icon=":material/event:"):
-                st.caption("Solo cambia desde cuándo rige; las cifras no se tocan y el cambio queda registrado. "
-                           "Si no es el día 1, ese mes se liquida solo desde ese día (incluido). Si esta delimitación "
-                           "corrigió a otra, la corregida se mueve con ella.")
+                st.caption("Solo cambia desde cuándo rige; las cifras no se tocan y el cambio queda registrado.",
+                           help="Si no es el día 1, ese mes se liquida solo desde ese día (incluido). Si esta "
+                                "delimitación corrigió a otra, la corregida se mueve con ella.")
                 a, b = st.columns([1, 2])
                 nueva = a.date_input("Rige desde", value=_fecha(d["vigente_desde"]), format="DD/MM/YYYY",
                                      key=f"aj_{did}_{d['vigente_desde']}")
@@ -693,9 +757,10 @@ with col_datos:
 
     # --- validación, porcentajes y confirmación del borrador -----------------------
     if es_borrador:
-        resultado = _bloque_resultado("3. Validación y porcentajes")
+        resultado = _bloque_resultado(_titulo_paso(3, "Validación y porcentajes", _estado_validacion(
+            sucio, bool(d["vigente_desde"]), resultado_guardado)))
         with st.container(border=True):
-            st.markdown("##### 4. Confirmar")
+            st.markdown(_titulo_paso(4, "Confirmar contra el PDF", "pendiente"))
             cotejo = st.checkbox("Cotejé cada cifra y la fecha de vigencia contra el PDF.", key=f"cot_{did}",
                                  disabled=sucio or not resultado.ok)
             if st.button("Revisar y confirmar…", type="primary", icon=":material/verified:",
@@ -707,6 +772,11 @@ with col_datos:
                 st.caption("Corrija lo marcado en rojo para poder confirmar. La aplicación no ajusta cifras sola.")
 
     _bloque_central()
+
+# --- avance del borrador (arriba) ------------------------------------------------
+if es_borrador:
+    with pasos:
+        _avance(sucio, bool(filas), bool(d["vigente_desde"]), resultado_guardado)
 
 # --- barra de navegación (arriba) ------------------------------------------------
 with barra:

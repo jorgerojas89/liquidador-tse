@@ -105,6 +105,16 @@ def tabla(filas, *, dinero=(), energia=(), porcentajes=(), hectareas=(), cifras=
     return df.style.format(formatos, na_rep="—")
 
 
+def ver_tabla(datos, *, vacio: str = "—", alto="content", **opciones):
+    """Dibuja una tabla con las opciones de la aplicación: sin índice, a todo el
+    ancho y con `vacio` en las celdas vacías. Hace falta porque Streamlit pinta
+    las celdas nulas con su marcador (por defecto «None») y no con el formato
+    del Styler. En hectáreas, pase vacio="N/A" (la declaración del IGAC)."""
+    opciones.setdefault("hide_index", True)
+    opciones.setdefault("width", "stretch")
+    return st.dataframe(datos, placeholder=vacio, height=alto, **opciones)
+
+
 # Rutas de las pantallas, para los enlaces entre ellas (st.page_link).
 PAGINA = {
     "Delimitaciones": "paginas/delimitaciones.py", "Generación XM": "paginas/generacion_xm.py",
@@ -121,6 +131,30 @@ ICONO = {
 def ir_a(pantalla: str, texto: str | None = None) -> None:
     """Enlace a otra pantalla, para que un aviso diga dónde se resuelve y lleve allí."""
     st.page_link(PAGINA[pantalla], label=texto or f"Ir a {pantalla}", icon=ICONO[pantalla])
+
+
+def franja(titulo: str, anchos: list[float]):
+    """Franja de estado de arriba (Liquidación, Exportar, Proyecciones): el título
+    y, al lado, las columnas para el periodo, las insignias y la acción. Devuelve
+    esas columnas, sin la del título (que es la primera de `anchos`)."""
+    columnas = st.container(border=True).columns(anchos, vertical_alignment="center")
+    columnas[0].markdown(f"## {titulo}")
+    return columnas[1:]
+
+
+def insignia(color: str, icono: str, texto: str) -> str:
+    """Insignia con ícono y texto: el color nunca va solo."""
+    return f":{color}-badge[:material/{icono}: {texto}]"
+
+
+# Carácter de lo que se muestra: debe ser inconfundible en todas las pantallas.
+OFICIAL = insignia("green", "verified", "OFICIAL (TXF)")
+PRELIMINAR = insignia("orange", "hourglass_top", "PRELIMINAR")
+ESTIMACION = insignia("orange", "trending_up", "ESTIMACIÓN · no es una liquidación")
+
+
+def insignia_sin_generacion(n: int | None = None) -> str:
+    return insignia("orange", "power_off", "Sin generación" + (f": {n}" if n is not None else ""))
 
 
 def autoridades_maestro(con) -> dict[str, dict]:

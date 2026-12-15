@@ -18,8 +18,8 @@ from decimal import Decimal
 import pandas as pd
 import streamlit as st
 
-from paginas.comun import (autoridades_maestro, conexion, criterio_aplicado, ir_a, kwh, mes_largo, pesos,
-                           repo, tabla)
+from paginas.comun import (OFICIAL, PRELIMINAR, autoridades_maestro, conexion, criterio_aplicado, franja,
+                           insignia_sin_generacion, ir_a, kwh, mes_largo, pesos, repo, tabla, ver_tabla)
 from datos import liquidar_mes as lm
 from motor.delimitacion import NO_ATRIBUIBLE, TEXTO_NO_ATRIBUIBLE, TIPOS_AREA, texto_colombiano
 from motor.liquidacion import CITA_BOLSA, CITA_UMBRAL, CITA_VENTAS
@@ -61,45 +61,43 @@ def _prioridad(x) -> tuple:
 # Franja de estado: qué mes, de qué carácter, qué falta y Guardar
 # ---------------------------------------------------------------------------
 
-with st.container(border=True):
-    c_tit, c_per, c_est, c_bot = st.columns([1.25, 1.35, 2.9, 1.5], vertical_alignment="center")
-    c_tit.markdown("## Liquidación")
-    periodo = c_per.selectbox("Periodo", periodos, key="liq_periodo", label_visibility="collapsed",
-                              format_func=lambda p: mes_largo(p).capitalize())
-    mes = lm.calcular_mes(con, periodo)
-    pendientes = lm.pendientes_de_guardar(con, mes)
-    guardadas = lm.liquidaciones_guardadas(con, periodo)
-    huerfanas = lm.guardadas_que_ya_no_liquidan(con, mes)
-    parciales = [x for x in mes.liquidadas if x.parcial]
-    sin_gen = [x for x in mes.liquidadas if x.sin_generacion]
+c_per, c_est, c_bot = franja("Liquidación", [1.25, 1.35, 2.9, 1.5])
+periodo = c_per.selectbox("Periodo", periodos, key="liq_periodo", label_visibility="collapsed",
+                          format_func=lambda p: mes_largo(p).capitalize())
+mes = lm.calcular_mes(con, periodo)
+pendientes = lm.pendientes_de_guardar(con, mes)
+guardadas = lm.liquidaciones_guardadas(con, periodo)
+huerfanas = lm.guardadas_que_ya_no_liquidan(con, mes)
+parciales = [x for x in mes.liquidadas if x.parcial]
+sin_gen = [x for x in mes.liquidadas if x.sin_generacion]
 
-    estado = []
-    if mes.tvb is None:
-        estado.append(":red-badge[:material/block: Falta la TVB]")
-    if mes.caracter == "oficial":
-        estado.append(":green-badge[:material/verified: OFICIAL (TXF)]")
-    elif mes.caracter == "preliminar":
-        estado.append(":orange-badge[:material/hourglass_top: PRELIMINAR]")
-    if sin_gen:
-        estado.append(f":orange-badge[:material/power_off: {lm.SIN_GENERACION}: {len(sin_gen)}]")
-    if parciales:
-        estado.append(f":blue-badge[:material/date_range: Mes parcial: {len(parciales)}]")
-    if mes.no_liquidadas:
-        estado.append(f":gray-badge[:material/block: No liquidados: {len(mes.no_liquidadas)}]")
-    c_est.markdown(" ".join(estado))
+estado = []
+if mes.tvb is None:
+    estado.append(":red-badge[:material/block: Falta la TVB]")
+if mes.caracter == "oficial":
+    estado.append(OFICIAL)
+elif mes.caracter == "preliminar":
+    estado.append(PRELIMINAR)
+if sin_gen:
+    estado.append(insignia_sin_generacion(len(sin_gen)))
+if parciales:
+    estado.append(f":blue-badge[:material/date_range: Mes parcial: {len(parciales)}]")
+if mes.no_liquidadas:
+    estado.append(f":gray-badge[:material/block: No liquidados: {len(mes.no_liquidadas)}]")
+c_est.markdown(" ".join(estado))
 
-    guardar = False
-    if not mes.liquidadas:
-        c_bot.button("Nada que guardar", icon=":material/save:", width="stretch", disabled=True, key="liq_nada")
-    elif not pendientes:
-        with c_bot:
-            ir_a("Exportar", "Guardada · Exportar")
-    else:
-        etiqueta = "preliminar" if mes.caracter == "preliminar" else "oficial"
-        guardar = c_bot.button(f"Guardar {etiqueta} ({len(pendientes)})", type="primary", icon=":material/save:",
-                               width="stretch", key="liq_guardar",
-                               help=f"Guarda {mes_largo(periodo)}: crea una versión nueva de cada central cuyo "
-                                    "cálculo cambió. Las versiones anteriores se conservan.")
+guardar = False
+if not mes.liquidadas:
+    c_bot.button("Nada que guardar", icon=":material/save:", width="stretch", disabled=True, key="liq_nada")
+elif not pendientes:
+    with c_bot:
+        ir_a("Exportar", "Guardada · Exportar")
+else:
+    etiqueta = "preliminar" if mes.caracter == "preliminar" else "oficial"
+    guardar = c_bot.button(f"Guardar {etiqueta} ({len(pendientes)})", type="primary", icon=":material/save:",
+                           width="stretch", key="liq_guardar",
+                           help=f"Guarda {mes_largo(periodo)}: crea una versión nueva de cada central cuyo "
+                                "cálculo cambió. Las versiones anteriores se conservan.")
 
 # Una línea con lo guardado y lo pendiente, debajo de la franja.
 linea = []
@@ -183,10 +181,10 @@ if vista == "Centrales":
     centrales = sorted(mes.liquidadas, key=_prioridad)
     lista, detalle = st.columns([1, 1], gap="large")
     with lista:
-        sel = st.dataframe(
+        sel = ver_tabla(
             tabla([{"Proyecto": x.nombre, "Estado": _estado(x), "Bolsa del 3 %": x.calculo.bolsa_car_pnn}
                    for x in centrales], dinero=("Bolsa del 3 %",)),
-            hide_index=True, width="stretch", height=min(35 * (len(centrales) + 1) + 3, 640),
+            alto=min(35 * (len(centrales) + 1) + 3, 640),
             on_select="rerun", selection_mode="single-row", key=f"liq_lista_{periodo}",
             alt="Centrales liquidadas en el mes; elija una para ver su cálculo")
         st.caption("Primero las que conviene revisar. Elija una para ver su cálculo."
@@ -204,7 +202,7 @@ if vista == "Centrales":
         insignias = [":green-badge[:material/verified: Oficial]" if x.caracter == "oficial"
                      else f":orange-badge[:material/hourglass_top: PRELIMINAR ({g['version_xm']})]"]
         if x.sin_generacion:
-            insignias.append(f":orange-badge[:material/power_off: {lm.SIN_GENERACION}]")
+            insignias.append(insignia_sin_generacion())
         insignias.append(f":blue-badge[:material/date_range: Días {x.dias}]" if x.parcial
                          else ":gray-badge[Mes completo]")
         if len(x.proyectos) > 1:
@@ -237,8 +235,7 @@ if vista == "Centrales":
                 "Autoridad": f.autoridad if f.participa
                 else f"No atribuible ({TIPOS_AREA[f.tipo_area].lower()}): no participa",
                 COL_APLICADO: f.porcentaje, "Monto": f.monto})
-        st.dataframe(tabla(filas, porcentajes=(COL_APLICADO,), dinero=("Monto",)), hide_index=True,
-                     width="stretch", height="content",
+        ver_tabla(tabla(filas, porcentajes=(COL_APLICADO,), dinero=("Monto",)),
                      column_config={"Monto": st.column_config.Column(width="medium")},
                      alt="Participación y monto de cada autoridad en la central")
         st.caption(f"Σ montos = {pesos(k.a_transferir)} · bolsa = {pesos(k.bolsa_car_pnn)}"
@@ -257,8 +254,8 @@ if vista == "Centrales":
                         fila["S2ᵢ (ha)"] = f.s2_ha
                 fila[COL_IGAC], fila[COL_APLICADO] = f.porcentaje_igac, f.porcentaje
                 ha.append(fila)
-            st.dataframe(tabla(ha, hectareas=("S1ᵢ (ha)", "S2ᵢ (ha)"), porcentajes=(COL_IGAC, COL_APLICADO)),
-                         hide_index=True, width="stretch", height="content")
+            ver_tabla(tabla(ha, hectareas=("S1ᵢ (ha)", "S2ᵢ (ha)"), porcentajes=(COL_IGAC, COL_APLICADO)),
+                      vacio="N/A", column_config={"Nombre": st.column_config.TextColumn(width="medium")})
             notas = [k.texto_formula()]
             if k.formula:
                 notas.append(f"Suma de CAR y Parques: S1_T = {texto_colombiano(s1_t, 5)} ha"
@@ -290,12 +287,11 @@ elif vista == "Total por autoridad":
         st.info(f"Nada que transferir en {mes_largo(periodo)}. Vea el motivo en «No liquidados».",
                 icon=":material/block:")
     else:
-        st.dataframe(tabla([{
+        ver_tabla(tabla([{
             "Sigla": s, "Autoridad ambiental": _autoridad(s),
             "Centrales": sum(any(f.autoridad == s and f.razon > 0 for f in x.calculo.filas) for x in mes.liquidadas),
             "Monto": m,
         } for s, m in sorted(por.items(), key=lambda kv: (-kv[1], kv[0].casefold()))], dinero=("Monto",)),
-            hide_index=True, width="stretch", height="content",
             column_config={"Monto": st.column_config.Column(width="medium")},
             alt="Monto total por autoridad ambiental, de mayor a menor")
         st.caption("De mayor a menor monto. Haga clic en un encabezado para ordenar de otra forma.")
@@ -309,7 +305,7 @@ elif vista == "No liquidados":
         st.success("Todas las centrales se liquidaron en este mes.", icon=":material/check_circle:")
     else:
         st.caption("Quedan listadas y sin monto: la aplicación no estima ni reparte por partes iguales.")
-        st.dataframe(pd.DataFrame([{
+        ver_tabla(pd.DataFrame([{
             "Proyecto": x.nombre, "Central XM": x.codigo or "—", "Motivo": x.motivo, "Detalle": x.detalle,
-        } for x in mes.no_liquidadas]), hide_index=True, width="stretch", height="content",
+        } for x in mes.no_liquidadas]),
             alt="Proyectos que no se liquidan en el mes y por qué")

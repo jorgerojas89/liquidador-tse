@@ -13,17 +13,16 @@ from decimal import Decimal
 import pandas as pd
 import streamlit as st
 
-from paginas.comun import conexion, ir_a, repo, tabla
+from paginas.comun import conexion, ir_a, repo, tabla, ver_tabla
 from datos import cargue_xm as cx
 from datos.rutas import dir_xm
 from motor.delimitacion import texto_colombiano
 
 con = conexion()
 st.title("Generación de XM")
-st.caption(
-    "Se guardan todos los recursos y todas las versiones de XM. Solo la versión firme (**TXF**) produce una "
-    "liquidación oficial; con TX1…TX5 es preliminar. Un mes que el archivo no cubre completo no se liquida."
-)
+st.caption("Cargue el Excel de XM y revise qué centrales cruzan con un proyecto.",
+           help="Se guardan todos los recursos y todas las versiones de XM. Solo la versión firme (TXF) produce una "
+                "liquidación oficial; con TX1…TX5 es preliminar. Un mes que el archivo no cubre completo no se liquida.")
 
 versiones = {r["codigo"]: r for r in con.execute("SELECT * FROM versiones_xm ORDER BY orden")}
 
@@ -113,7 +112,7 @@ with st.expander("Cargar un archivo de XM", icon=":material/upload_file:", expan
                 "Días en el archivo": "Total mensual" if dias is None else f"{dias} de {dias_mes}",
                 "Estado": "Completo" if dias is None or dias == dias_mes else "Incompleto: no se liquida",
             })
-        st.dataframe(pd.DataFrame(meses), hide_index=True, width="stretch")
+        ver_tabla(pd.DataFrame(meses))
         for aviso in lectura.avisos:
             st.warning(aviso, icon=":material/info:")
 
@@ -160,23 +159,28 @@ if st.session_state.get("xm_carga") not in cargas:
     st.session_state["xm_carga"] = next(iter(cargas))
 carga_id = st.selectbox(
     "Cargue", list(cargas), key="xm_carga",
-    format_func=lambda i: f"{i} · {cargas[i]['archivo_nombre']} · {cargas[i]['desde']} a {cargas[i]['hasta']} "
-                          f"· cargado el {cargas[i]['cargada_en'][:10]}",
+    format_func=lambda i: f"{cargas[i]['desde']} a {cargas[i]['hasta']} · {cargas[i]['archivo_nombre']}",
 )
 carga = cargas[carga_id]
 st.caption(
-    f"SHA-256 {carga['archivo_sha256']} · formato {carga['formato'] or '—'} · "
+    f"Cargue {carga_id} del {carga['cargada_en'][:10]} · formato {carga['formato'] or '—'} · "
     + (f"versión declarada {carga['version_declarada']}" if carga["version_declarada"] else "versión tomada del archivo")
-    + (f" · {carga['observaciones']}" if carga["observaciones"] else "")
+    + f" · SHA-256 {carga['archivo_sha256'][:12]}…"
+    + (f" · {carga['observaciones']}" if carga["observaciones"] else ""),
+    help=f"SHA-256 completo del archivo: {carga['archivo_sha256']}",
 )
 
 r = cx.resumen_carga(con, carga_id)
 a, b, c, d = st.columns(4)
 a.metric("Centrales con proyecto", len(r.con_proyecto),
          help="Una central de XM puede corresponder a varios proyectos del IGAC (GUATRON, PAJARITO).")
-b.metric("Proyectos sin generación", len(r.proyectos_sin_generacion) + len(r.proyectos_sin_central))
-c.metric("Hidráulicas sin proyecto", len(r.hidraulicas_sin_proyecto))
-d.metric("Bajo el umbral o sin determinar", len(r.bajo_umbral))
+b.metric("Proyectos sin generación", len(r.proyectos_sin_generacion) + len(r.proyectos_sin_central),
+         help="Proyectos cuya central no aparece en el archivo o que no tienen central de XM enlazada.")
+c.metric("Hidráulicas sin proyecto", len(r.hidraulicas_sin_proyecto),
+         help="Centrales hidráulicas del archivo sin delimitación del IGAC. No se liquidan; sirven para detectar "
+              "enlaces faltantes.")
+d.metric("Bajo el umbral o sin determinar", len(r.bajo_umbral),
+         help="Art. 45 de la Ley 99 de 1993: tributan las empresas con más de 10.000 kW instalados (por empresa).")
 
 CUENTA_VISTA = {
     "Proyectos": len(r.con_proyecto), "Meses": len(r.periodos),
@@ -184,7 +188,7 @@ CUENTA_VISTA = {
     "Hidráulicas sin proyecto": len(r.hidraulicas_sin_proyecto), "Umbral": len(r.bajo_umbral),
 }
 vista = st.segmented_control(
-    "Ver", list(CUENTA_VISTA), default="Proyectos", key="xm_vista",
+    "Ver", list(CUENTA_VISTA), default="Proyectos", key="xm_vista", label_visibility="collapsed", required=True,
     format_func=lambda v: f"{v} ({CUENTA_VISTA[v]})",
 )
 
@@ -192,8 +196,9 @@ periodos = [p["periodo"] for p in r.periodos]
 incompletos = {p["periodo"] for p in r.periodos if p["dias_archivo"] is not None and p["dias_archivo"] < p["dias_mes"]}
 
 if vista == "Proyectos":
-    st.caption("Generación del mes en kWh. Un asterisco (*) marca un mes en que la central no trae todos los días: "
-               "XM omite los días sin generación. Los meses incompletos no se liquidan.")
+    st.caption("Generación del mes en kWh. * = la central no trae todos los días.",
+               help="XM omite los días sin generación; los que faltan se toman como sin generación. Los meses "
+                    "incompletos (el archivo no cubre todos los días) no se liquidan.")
     filas = []
     for central in r.con_proyecto:
         fila = {"Central": central.codigo, "Proyectos": "; ".join(central.proyectos), "Recurso XM": central.recurso,
@@ -209,55 +214,52 @@ if vista == "Proyectos":
                 fila[etiqueta] = _kwh(dato["generacion_kwh"]) + (" *" if falta > 0 else "")
         filas.append(fila)
     derecha = st.column_config.TextColumn(alignment="right")
-    st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch", height="content",
-                 column_config={k: derecha for k in (filas[0] if filas else {}) if k[:2] == "20"},
-                 alt="Generación mensual de cada central con proyecto")
+    fijas = {"Central": st.column_config.TextColumn(pinned=True),
+             "Proyectos": st.column_config.TextColumn(pinned=True, width="medium")}
+    ver_tabla(pd.DataFrame(filas),
+              column_config={**fijas, **{k: derecha for k in (filas[0] if filas else {}) if k[:2] == "20"}},
+              alt="Generación mensual de cada central con proyecto")
 
 elif vista == "Meses":
-    st.dataframe(pd.DataFrame([{
+    ver_tabla(pd.DataFrame([{
         "Mes": p["periodo"],
         "Versión": ", ".join(sorted(p["versiones"], key=lambda v: versiones[v]["orden"])),
         "Carácter": _caracter(p["versiones"]),
         "Recursos": p["recursos"],
         "Días en el archivo": "Total mensual" if p["dias_archivo"] is None else f"{p['dias_archivo']} de {p['dias_mes']}",
         "Estado": "Incompleto: no se liquida" if p["periodo"] in incompletos else "Completo",
-    } for p in r.periodos]), hide_index=True, width="stretch")
+    } for p in r.periodos]))
 
 elif vista == "Sin cruce":
     if r.proyectos_sin_generacion:
         st.markdown("**Proyectos cuya central no aparece en este archivo**")
-        st.dataframe(pd.DataFrame([{"Proyecto": x["proyecto"], "Central XM": x["codigo"]}
-                                   for x in r.proyectos_sin_generacion]), hide_index=True, width="stretch")
+        ver_tabla(pd.DataFrame([{"Proyecto": x["proyecto"], "Central XM": x["codigo"]}
+                                for x in r.proyectos_sin_generacion]))
     if r.proyectos_sin_central:
         st.markdown("**Proyectos sin central de XM enlazada**")
-        st.caption("El enlace se hace en el detalle de cada delimitación («Cambiar central de XM»).")
-        ir_a("Delimitaciones", "Ir a Delimitaciones")
-        st.dataframe(pd.DataFrame({"Proyecto": r.proyectos_sin_central}), hide_index=True, width="stretch")
+        ver_tabla(pd.DataFrame({"Proyecto": r.proyectos_sin_central}))
+        ir_a("Delimitaciones", "Enlazarlos en Delimitaciones («Cambiar central de XM»)")
     if not (r.proyectos_sin_generacion or r.proyectos_sin_central):
         st.success("Todos los proyectos tienen central de XM y todas aparecen en este archivo.",
                    icon=":material/check_circle:")
 
 elif vista == "Hidráulicas sin proyecto":
-    st.caption("Centrales hidráulicas del archivo que no corresponden a ninguna delimitación del IGAC. "
-               "No se liquidan; se listan para detectar enlaces faltantes.")
-    st.dataframe(tabla([{
+    st.caption("No corresponden a ninguna delimitación del IGAC: no se liquidan.")
+    ver_tabla(tabla([{
         "Central": x.codigo, "Recurso XM": x.recurso,
         "Empresa": x.sujecion.agente if x.sujecion else x.agente, "Umbral": _umbral(x),
         "Generación del cargue (kWh)": sum((v["generacion_kwh"] or Decimal(0) for v in x.por_periodo.values()),
                                            Decimal(0)),
-    } for x in r.hidraulicas_sin_proyecto], energia=("Generación del cargue (kWh)",)), hide_index=True,
-        width="stretch", alt="Centrales hidráulicas del archivo sin proyecto del IGAC")
+    } for x in r.hidraulicas_sin_proyecto], energia=("Generación del cargue (kWh)",)), alt="Centrales hidráulicas del archivo sin proyecto del IGAC")
 
 elif vista == "Umbral":
-    st.caption(
-        "Art. 45 de la Ley 99 de 1993: tributan las empresas cuya potencia instalada total supera 10.000 kW "
-        "(por empresa, no por central). Se usa la capacidad efectiva neta del archivo mensual de XM más reciente "
-        "con año igual o anterior al del periodo; el archivo de 2026 no trae capacidad."
-    )
+    st.caption("Tributan las empresas con más de 10.000 kW instalados en total (art. 45 de la Ley 99 de 1993).",
+               help="Por empresa, no por central. Se usa la capacidad efectiva neta del archivo mensual de XM más "
+                    "reciente con año igual o anterior al del periodo; el archivo de 2026 no trae capacidad.")
     if r.bajo_umbral:
-        st.dataframe(pd.DataFrame([{
+        ver_tabla(pd.DataFrame([{
             "Central": x.codigo, "Recurso XM": x.recurso, "Proyectos": "; ".join(x.proyectos) or "—",
             "Empresa": x.sujecion.agente if x.sujecion else x.agente, "Umbral": _umbral(x),
-        } for x in r.bajo_umbral]), hide_index=True, width="stretch")
+        } for x in r.bajo_umbral]))
     if not any(x.estado_umbral != "sujeta" for x in r.con_proyecto):
         st.success("Todas las centrales con proyecto pertenecen a empresas sujetas.", icon=":material/check_circle:")
